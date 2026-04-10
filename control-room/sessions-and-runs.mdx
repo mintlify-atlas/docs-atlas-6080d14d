@@ -1,0 +1,168 @@
+---
+title: "Sessions and runs: Fullmag runtime model"
+description: "Fullmag organises every simulation as a session that owns one run. Sessions track lifecycle state, diagnostics, and artifacts from start to terminal."
+---
+
+Every invocation of `fullmag script.py` creates exactly one **session**. The session is the top-level runtime execution context: it owns the full lifecycle from script loading through to a terminal state such as `completed`, `failed`, or `cancelled`. Within the session lives exactly one **run** — the execution payload that carries the resolved backend, scalar traces, field frames, and artifacts produced by the solver. The browser control room is session-oriented first and derives run identity from session data.
+
+## Session
+
+A session owns the following:
+
+- **Launcher context** — the script path, requested backend, device, precision, and execution mode
+- **Normalized problem summary** — validated and normalised `ProblemIR` produced by Rust after the Python helper returns
+- **Plan summary** — the resolved execution plan including backend selection and capability outcomes
+- **Lifecycle state** — the current status code (see below)
+- **Diagnostics** — validation errors, planning warnings, and capability reports
+- **Logs** — engine log lines timestamped in milliseconds
+- **Event stream** — the live runtime channel; subscribe at `GET /v1/sessions/:id/events`
+- **Artifact index** — the index of all files written under the run's artifact directory
+- **Cancellation state** — whether cancellation is currently allowed
+
+### Session manifest fields
+
+The `SessionManifest` returned by the API carries these stable fields:
+
+| Field | Description |
+|---|---|
+| `session_id` | Stable unique identifier for the session |
+| `run_id` | Identifier of the associated run |
+| `status` | Current lifecycle state code |
+| `script_path` | Path to the Python script that created the session |
+| `problem_name` | Human-readable problem name from the script |
+| `requested_backend` | The backend the user asked for (`fdm`, `fem`, `auto`) |
+| `requested_device` | The device target (`cpu`, `gpu`, `auto`) |
+| `requested_precision` | The precision target (`single`, `double`) |
+| `requested_mode` | The execution mode (`strict`, `extended`, `hybrid`) |
+| `resolved_backend` | The backend Rust actually selected (populated after planning) |
+| `resolved_device` | The device Rust actually selected |
+| `resolved_precision` | The precision Rust actually selected |
+| `resolved_runtime_family` | The runtime family identifier when a managed runtime is used |
+| `artifact_dir` | Filesystem path to the artifact directory for this run |
+| `started_at_unix_ms` | Session creation timestamp |
+| `plan_summary` | Full planning outcome as a JSON value |
+
+<Note>
+  The distinction between `requested_*` and `resolved_*` fields is intentional and non-negotiable in the architecture. Planning may resolve `auto` into a concrete backend, but the user's original intent is always preserved in the `requested_*` fields and must never be silently erased.
+</Note>
+
+## Session lifecycle states
+
+Sessions move through a well-defined set of states. `completed`, `failed`, and `cancelled` are terminal — a session in any of these states will not transition further.
+
+```text
+starting
+  └─> loading_script
+        └─> validating
+              └─> planning
+                    └─> running
+                          ├─> completed
+                          ├─> failed
+                          └─> cancelled
+```
+
+<Note>
+  A session may fail before entering `running`. Validation or planning failure still produces a real session record with diagnostics. The control room displays these diagnostics so you can correct the script before re-running.
+</Note>
+
+Remote-capable deployments may extend the state machine with additional intermediate states:
+
+- `staging_input`
+- `submitting`
+- `queued`
+- `allocating`
+- `staging_runtime`
+- `running_remote`
+- `staging_output`
+
+## Run
+
+A run is the execution payload owned by a session. In v1, one session maps to exactly one run.
+
+A run owns:
+
+- **Resolved backend** — the concrete backend that executed the simulation
+- **Execution mode** — `strict`, `extended`, or `hybrid`
+- **Execution precision** — `single` or `double`
+- **Scalar traces** — per-step values for `time`, `solver_dt`, `mx`, `my`, `mz`, `e_ex`, `e_demag`, `e_ext`, `e_total`, `max_dm_dt`, `max_h_eff`, `max_h_demag`
+- **Field frames** — on-demand access to saved field snapshots
+- **Artifact set** — the collection of all files produced by the run
+- **Provenance bundle** — problem id, session id, run id, backend, mode, precision, solver revision, device info, source hash, plan hash
+
+### Run manifest fields
+
+| Field | Description |
+|---|---|
+| `run_id` | Stable unique identifier for the run |
+| `session_id` | The owning session |
+| `status` | Run execution status |
+| `total_steps` | Total number of completed solver steps |
+| `final_time` | Simulation time at the end of the run (seconds) |
+| `final_e_ex` | Exchange energy at completion (J) |
+| `final_e_demag` | Demagnetization energy at completion (J) |
+| `final_e_ext` | External field energy at completion (J) |
+| `final_e_total` | Total energy at completion (J) |
+| `artifact_dir` | Filesystem path to the artifact directory |
+
+## Singleton current-live workspace
+
+For local interactive work the control room does not require per-session URL routing. Instead, the API exposes a **singleton current-live workspace** that always reflects the active session:
+
+```text
+GET   /v1/live/current/bootstrap   — full snapshot for initial page load
+GET   /ws/live/current             — live WebSocket stream
+POST  /v1/live/current/commands    — send commands to the running session
+POST  /v1/live/current/preview/selection — change the displayed quantity
+```
+
+The browser loads the workspace from `/` and does not need a `?session=` query parameter. The session and run identity are embedded in every `session_state` message delivered through the WebSocket.
+
+## Session and run API endpoints
+
+<Tabs>
+  <Tab title="Session endpoints">
+    ```text
+    GET    /v1/sessions              — list sessions with lightweight summaries
+    POST   /v1/sessions              — create a session (when the API is the creator)
+    GET    /v1/sessions/:id          — fetch the canonical session summary
+    GET    /v1/sessions/:id/events   — subscribe to the session event stream
+    POST   /v1/sessions/:id/cancel   — request cancellation
+    ```
+  </Tab>
+  <Tab title="Run endpoints">
+    ```text
+    GET    /v1/runs/:id/summary               — resolved execution summary
+    GET    /v1/runs/:id/metadata              — provenance and stable metadata
+    GET    /v1/runs/:id/scalars               — scalar traces (time, step, energies, …)
+    GET    /v1/runs/:id/fields/:name/latest   — latest frame for a named field
+    GET    /v1/runs/:id/fields/:name?step=N   — specific step frame for a named field
+    GET    /v1/runs/:id/artifacts             — artifact index
+    GET    /v1/runs/:id/artifacts/:path       — direct artifact access
+    ```
+  </Tab>
+</Tabs>
+
+## Session coexistence and persistence
+
+Multiple sessions accumulate in the local session store across invocations. Each session is identified by a stable `session_id` that does not change even if a scheduler job id or a staging path changes underneath it in remote deployments. Session records are retained locally so the control room can display both live and completed sessions. The singleton workspace at `/` always shows the most recently active session; earlier completed sessions are accessible through the session-oriented `/v1/sessions/:id` endpoints.
+
+## How Python and Rust share responsibility
+
+```text
+fullmag script.py
+  │
+  ├── Rust host binary
+  │     ├── spawns Python helper in the active user environment
+  │     ├── receives canonical ProblemIR from the helper
+  │     ├── runs validation, normalisation, capability checks, and planning
+  │     ├── creates the session record
+  │     ├── starts the local API server
+  │     └── dispatches execution to the resolved backend
+  │
+  └── Python helper (packages/fullmag-py)
+        ├── loads the user script
+        ├── evaluates the Python DSL objects
+        └── serialises ProblemIR back to Rust
+```
+
+Rust owns session management, planning truth, and provenance. Python owns the authoring DSL and script loading. The browser consumes session and run resources produced by Rust and must not invent capability decisions or infer backend truth from artifact filenames alone.

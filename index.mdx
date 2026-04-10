@@ -1,97 +1,55 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Fullmag: micromagnetics simulation platform"
+description: "Fullmag lets you author, run, and visualize micromagnetics simulations from a single Python script — with FDM, FEM, and CUDA GPU backends."
 ---
 
-## Setting up
+Fullmag is a micromagnetics simulation platform built around one contract: the shared interface describes a physical problem, not a numerical mesh layout. Write Python, run anywhere — from laptop to HPC cluster.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Get started" icon="rocket" href="/quickstart">
+    Run your first simulation in minutes with a working example
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Installation" icon="download" href="/installation">
+    Install Fullmag and set up your build environment
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Python DSL" icon="python" href="/python-dsl/overview">
+    Learn the embedded Python authoring surface
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Backends" icon="microchip" href="/backends/overview">
+    Choose between FDM, FEM, CPU, and GPU backends
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why Fullmag?
 
-Everything you need to create world-class documentation.
+<CardGroup cols={2}>
+  <Card title="Physics-first" icon="atom">
+    Every simulation is defined in physics terms — geometry, materials, energy terms, dynamics — never in grid indices or solver internals
+  </Card>
+  <Card title="One script, many targets" icon="arrows-split-up-and-left">
+    The same Python script runs on CPU reference, CUDA GPU, MFEM FEM, or HPC cluster via SLURM without modification
+  </Card>
+  <Card title="Live control room" icon="display">
+    Browser-based visualization of live and historical magnetization, scalar traces, and artifacts — launched automatically by the CLI
+  </Card>
+  <Card title="Validated execution" icon="shield-check">
+    Rust validates and plans every ProblemIR before dispatch — unsupported configurations surface as clear errors, not silent fallbacks
+  </Card>
+</CardGroup>
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+## Explore the docs
 
-## Need inspiration?
-
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<CardGroup cols={2}>
+  <Card title="Physics reference" icon="book-open" href="/physics/overview">
+    Exchange, demag, Zeeman, DMI, LLG dynamics, and eigenmodes
+  </Card>
+  <Card title="API reference" icon="code" href="/api/problem-ir">
+    Full Python API and HTTP control plane documentation
+  </Card>
+  <Card title="Control room" icon="gauge" href="/control-room/overview">
+    Sessions, runs, live observability, and artifact management
+  </Card>
+  <Card title="HPC cluster" icon="server" href="/backends/hpc-cluster">
+    SLURM integration, environment variables, and build profiles
+  </Card>
+</CardGroup>

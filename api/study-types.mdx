@@ -1,0 +1,480 @@
+---
+title: "Study types: TimeEvolution, Relaxation, Eigenmodes"
+description: "Fullmag study types: TimeEvolution, Relaxation, and Eigenmodes, with LLG dynamics parameters and every output directive class fully documented."
+---
+
+A **study** defines what a simulation should compute. Every `Problem` requires exactly one study
+object, passed to `Problem(study=...)`. The three study types—`TimeEvolution`, `Relaxation`, and
+`Eigenmodes`—share the same `LLG` dynamics object and a common sampling contract. All study types
+and output directives are importable directly from the `fullmag` namespace.
+
+---
+
+## `LLG`
+
+The Landau–Lifshitz–Gilbert dynamics object shared by all study types. It specifies the time
+integrator and optional adaptive timestep control.
+
+```python
+import fullmag as fm
+
+# Default: auto-select integrator, planner picks dt
+llg = fm.LLG()
+
+# Fixed timestep with explicit integrator
+llg = fm.LLG(integrator="heun", fixed_timestep=1e-13)
+
+# Adaptive timestep with RK45
+llg = fm.LLG(integrator="rk45", adaptive_timestep=fm.AdaptiveTimestep(atol=1e-6, rtol=1e-3))
+```
+
+<ParamField path="gamma" type="float" default="2.211e5">
+  Reduced gyromagnetic ratio γ in m/(A·s). Default is the standard Gilbert-form value.
+  Must be positive.
+</ParamField>
+
+<ParamField path="integrator" type="str" default='"auto"'>
+  Time integration algorithm. Values: `"auto"`, `"heun"`, `"rk4"`, `"rk23"`, `"rk45"`,
+  `"abm3"`. `"auto"` lets the planner select the best available integrator for the backend.
+  Aliases `"dp54"` → `"rk45"` and `"bs23"` → `"rk23"` are accepted and normalized.
+</ParamField>
+
+<ParamField path="fixed_timestep" type="float | None" default="None">
+  Fixed integration timestep in seconds. Mutually exclusive with `adaptive_timestep`. When
+  `None`, the runner uses a heuristic or adaptive default. Must be positive if provided.
+</ParamField>
+
+<ParamField path="adaptive_timestep" type="AdaptiveTimestep | None" default="None">
+  Adaptive timestep controller configuration. Only valid with integrators `"rk23"`, `"rk45"`,
+  or `"auto"`. Mutually exclusive with `fixed_timestep`.
+</ParamField>
+
+### `AdaptiveTimestep`
+
+Configuration for embedded-error adaptive time stepping (RK23 / RK45 / auto).
+
+```python
+ats = fm.AdaptiveTimestep(
+    atol=1e-6,
+    rtol=1e-3,
+    dt_initial=1e-14,
+    dt_min=1e-16,
+    dt_max=1e-12,
+    safety=0.9,
+    growth_limit=2.0,
+    shrink_limit=0.2,
+)
+```
+
+<ParamField path="atol" type="float" default="1e-6">
+  Absolute tolerance for the local error estimate. Must be positive.
+</ParamField>
+
+<ParamField path="rtol" type="float" default="1e-3">
+  Relative tolerance for the local error estimate. Must be positive.
+</ParamField>
+
+<ParamField path="dt_initial" type="float | None" default="None">
+  Initial guess for the timestep in seconds. Defaults to `dt_min` when `None`.
+</ParamField>
+
+<ParamField path="dt_min" type="float" default="1e-16">
+  Minimum allowed timestep in seconds. The integrator stops if the step would fall below this.
+</ParamField>
+
+<ParamField path="dt_max" type="float | None" default="None">
+  Maximum allowed timestep in seconds. Must be ≥ `dt_min` when provided.
+</ParamField>
+
+<ParamField path="safety" type="float" default="0.9">
+  Safety factor applied to the predicted optimal step. Must be in (0, 1].
+</ParamField>
+
+<ParamField path="growth_limit" type="float" default="2.0">
+  Maximum step growth factor per accepted step. Must be > 1.
+</ParamField>
+
+<ParamField path="shrink_limit" type="float" default="0.2">
+  Minimum step shrink factor per rejected step. Must be in (0, 1).
+</ParamField>
+
+<ParamField path="max_spin_rotation" type="float | None" default="None">
+  Optional maximum spin rotation per step (radians) as an additional timestep bound.
+</ParamField>
+
+---
+
+## `TimeEvolution`
+
+Integrates the LLG equation forward in time until the simulation clock reaches the `until=`
+argument passed to `Simulation.run()`.
+
+```python
+study = fm.TimeEvolution(
+    dynamics=fm.LLG(fixed_timestep=1e-13),
+    outputs=[
+        fm.SaveField("m",       every=50e-12),
+        fm.SaveScalar("E_total",every=10e-12),
+    ],
+)
+```
+
+<ParamField path="dynamics" type="LLG" required>
+  LLG dynamics configuration.
+</ParamField>
+
+<ParamField path="outputs" type="list[TimeOutputSpec]" required>
+  At least one output is required. Accepted types: `SaveField`, `SaveScalar`, `Snapshot`.
+</ParamField>
+
+IR: `{ "kind": "time_evolution", "dynamics": {...}, "sampling": {"outputs": [...]} }`
+
+---
+
+## `Relaxation`
+
+Energy minimization that drives the system toward a metastable equilibrium satisfying
+m × H_eff ≈ 0 under the constraint |m| = 1.
+
+```python
+study = fm.Relaxation(
+    outputs=[fm.SaveScalar("E_ex", every=10e-12)],
+    algorithm="llg_overdamped",
+    torque_tolerance=5e-2,
+    energy_tolerance=1e-21,
+    max_steps=50_000,
+    dynamics=fm.LLG(fixed_timestep=1e-13),
+)
+```
+
+<ParamField path="outputs" type="list[TimeOutputSpec]" required>
+  At least one output is required. Accepted types: `SaveField`, `SaveScalar`, `Snapshot`.
+</ParamField>
+
+<ParamField path="algorithm" type="str" default='"llg_overdamped"'>
+  Relaxation algorithm. Accepted values:
+
+  | Value                  | Description                                                   | Executable |
+  |------------------------|---------------------------------------------------------------|------------|
+  | `"llg_overdamped"`     | Damping-only LLG (precession disabled). FDM + FEM.           | Yes        |
+  | `"projected_gradient_bb"` | Barzilai–Borwein projected gradient on the sphere manifold. FDM. | Yes   |
+  | `"nonlinear_cg"`       | Nonlinear conjugate gradient (Polak–Ribière+). FDM.          | Yes        |
+  | `"tangent_plane_implicit"` | FEM linearly implicit relaxation. Reserved.              | No (planned)|
+</ParamField>
+
+<ParamField path="torque_tolerance" type="float" default="1e-4">
+  Maximum torque convergence threshold in A/m. The algorithm stops when
+  max_i |m_i × H_eff,i| ≤ torque_tolerance.
+</ParamField>
+
+<ParamField path="energy_tolerance" type="float | None" default="None">
+  Optional energy-change convergence threshold in Joules. When set, convergence requires both
+  torque and energy criteria to be met simultaneously.
+</ParamField>
+
+<ParamField path="max_steps" type="int" default="50000">
+  Hard cap on iterations. The algorithm stops unconditionally after this many steps regardless
+  of convergence state. Must be positive.
+</ParamField>
+
+<ParamField path="dynamics" type="LLG" default="LLG()">
+  LLG parameters. The `"llg_overdamped"` algorithm uses `dynamics` for gyromagnetic ratio and
+  timestep; other algorithms use it only for material consistency.
+</ParamField>
+
+---
+
+## `Eigenmodes`
+
+Spin-wave eigenmode analysis using the linearized LLG operator. Finds the `count` lowest (or
+nearest-to-target) eigenfrequencies and mode profiles around an equilibrium state.
+
+```python
+study = fm.Eigenmodes(
+    outputs=[fm.SaveSpectrum(), fm.SaveMode(indices=[0, 1, 2])],
+    count=20,
+    target="lowest",
+    equilibrium_source="relax",
+    include_demag=True,
+)
+```
+
+<ParamField path="outputs" type="list[EigenOutputSpec]" required>
+  At least one output is required. Accepted types: `SaveSpectrum`, `SaveMode`, `SaveDispersion`,
+  `SaveEigenDiagnostics`.
+</ParamField>
+
+<ParamField path="count" type="int" default="20">
+  Number of eigenmodes to compute. Must be positive.
+</ParamField>
+
+<ParamField path="target" type='"lowest" | "nearest"' default='"lowest"'>
+  Eigenvalue target. `"nearest"` requires `target_frequency` to be set.
+</ParamField>
+
+<ParamField path="target_frequency" type="float | None" default="None">
+  Target frequency in Hz when `target="nearest"`. Must be positive.
+</ParamField>
+
+<ParamField path="operator" type="str" default='"linearized_llg"'>
+  Eigenvalue operator. Currently only `"linearized_llg"` is supported.
+</ParamField>
+
+<ParamField path="equilibrium_source" type="str" default='"provided"'>
+  How to obtain the equilibrium state:
+  - `"provided"` — use the initial magnetization as-is.
+  - `"relax"` — run a relaxation first, then use the result.
+  - `"artifact"` — load state from a file (`equilibrium_artifact` path required).
+</ParamField>
+
+<ParamField path="include_demag" type="bool" default="True">
+  Whether to include the demagnetization contribution in the linearized operator.
+</ParamField>
+
+<ParamField path="normalization" type="str" default='"unit_l2"'>
+  Mode normalization convention. `"unit_l2"` or `"unit_max_amplitude"`.
+</ParamField>
+
+<ParamField path="damping_policy" type="str" default='"ignore"'>
+  `"ignore"` (default) computes undamped frequencies. `"include"` incorporates Gilbert damping
+  into the eigenvalue problem.
+</ParamField>
+
+<ParamField path="spin_wave_bc" type="str | dict" default='"free"'>
+  Spin-wave boundary condition. String values: `"free"`, `"pinned"`, `"periodic"`,
+  `"floquet"`, `"surface_anisotropy"`. A dict may be used for advanced BC configuration.
+</ParamField>
+
+<ParamField path="dynamics" type="LLG" default="LLG()">
+  LLG parameters (gyromagnetic ratio and material constants used in the operator).
+</ParamField>
+
+---
+
+## Output directives
+
+All output directives serialize into `sampling.outputs` inside the study IR.
+
+### `SaveField`
+
+Save a full 3D field (all components) periodically during time integration.
+
+```python
+fm.SaveField("m",       every=50e-12)
+fm.SaveField("H_eff",   every=50e-12)
+fm.SaveField("H_demag", every=50e-12)
+```
+
+<ParamField path="field" type="str" required>
+  Field quantity name. Supported values: `"m"`, `"H_demag"`, `"H_eff"`, `"H_ex"`, `"H_ext"`,
+  `"H_ant"`, `"H_ani"`, `"H_dmi"`, `"H_mel"`.
+</ParamField>
+
+<ParamField path="every" type="float" required>
+  Save interval in seconds. Must be positive.
+</ParamField>
+
+IR: `{ "kind": "field", "name": "m", "every_seconds": 5e-11 }`
+
+---
+
+### `SaveScalar`
+
+Save a scalar quantity (energy, time, or averaged magnetization component) periodically.
+
+```python
+fm.SaveScalar("E_total", every=10e-12)
+fm.SaveScalar("mx",      every=10e-12)
+```
+
+<ParamField path="scalar" type="str" required>
+  Scalar quantity name. Supported values: `"E_ex"`, `"E_demag"`, `"E_ext"`, `"E_total"`,
+  `"time"`, `"step"`, `"solver_dt"`, `"mx"`, `"my"`, `"mz"`, `"max_h_eff"`, `"max_dm_dt"`.
+</ParamField>
+
+<ParamField path="every" type="float" required>
+  Save interval in seconds. Must be positive.
+</ParamField>
+
+IR: `{ "kind": "scalar", "name": "E_total", "every_seconds": 1e-11 }`
+
+---
+
+### `Snapshot`
+
+Save a single field component periodically. More targeted than `SaveField` when only one
+component is needed for visualization.
+
+```python
+fm.Snapshot(field="m", component="z", every=10e-12)
+fm.Snapshot(field="m", component="3D", every=10e-12, layer="free_layer")
+```
+
+<ParamField path="field" type="str" required>
+  Base field name (e.g. `"m"`, `"H_demag"`). Must be a known field quantity.
+</ParamField>
+
+<ParamField path="component" type="str" required>
+  `"x"`, `"y"`, `"z"` for a single component, or `"3D"` for the full vector.
+</ParamField>
+
+<ParamField path="every" type="float" required>
+  Save interval in seconds. Must be positive.
+</ParamField>
+
+<ParamField path="layer" type="str | None" default="None">
+  Optional region or layer name to restrict the snapshot. `None` means all layers.
+</ParamField>
+
+---
+
+### `SaveSpectrum` (Eigenmodes only)
+
+Save the computed eigenfrequency spectrum.
+
+```python
+fm.SaveSpectrum(quantity="eigenfrequency", scope="per_sample")
+```
+
+<ParamField path="quantity" type="str" default='"eigenfrequency"'>
+  Quantity to save in the spectrum output.
+</ParamField>
+
+<ParamField path="scope" type="str" default='"per_sample"'>
+  `"per_sample"` or `"global"`.
+</ParamField>
+
+---
+
+### `SaveMode` (Eigenmodes only)
+
+Save spatial mode profiles for selected mode indices or tracked branches.
+
+```python
+fm.SaveMode(indices=[0, 1, 2])        # save modes 0, 1, 2
+fm.SaveMode(branches=[0])             # save tracked branch 0
+```
+
+<ParamField path="field" type="str" default='"mode"'>
+  Field to save for each mode profile.
+</ParamField>
+
+<ParamField path="indices" type="list[int]" default="[]">
+  Raw mode indices to save. Must be ≥ 0 and unique. At least one of `indices` or `branches`
+  must be non-empty.
+</ParamField>
+
+<ParamField path="branches" type="list[int]" default="[]">
+  Tracked branch indices from `ModeTracking`. Must be ≥ 0 and unique.
+</ParamField>
+
+---
+
+### `SaveDispersion` (Eigenmodes only)
+
+Save a dispersion curve (eigenfrequency vs. k-vector) when a `k_sampling` path is configured.
+
+```python
+fm.SaveDispersion(name="dispersion", include_branch_table=True)
+```
+
+<ParamField path="name" type="str" default='"dispersion"'>
+  Output artifact name.
+</ParamField>
+
+<ParamField path="include_branch_table" type="bool" default="True">
+  Whether to include the mode-tracking branch table in the output.
+</ParamField>
+
+---
+
+### `SaveEigenDiagnostics` (Eigenmodes only)
+
+Save solver diagnostics for post-hoc quality assessment.
+
+```python
+fm.SaveEigenDiagnostics()
+```
+
+<ParamField path="include_tracking" type="bool" default="True">
+  Include mode-tracking diagnostics.
+</ParamField>
+
+<ParamField path="include_residuals" type="bool" default="True">
+  Include eigenvalue residual norms.
+</ParamField>
+
+<ParamField path="include_overlaps" type="bool" default="True">
+  Include mode overlap matrices.
+</ParamField>
+
+<ParamField path="include_tangent_leakage" type="bool" default="True">
+  Include tangent-space leakage diagnostics.
+</ParamField>
+
+<ParamField path="include_orthogonality" type="bool" default="True">
+  Include mode orthogonality check.
+</ParamField>
+
+---
+
+## Complete examples
+
+<Tabs>
+  <Tab title="TimeEvolution">
+    ```python
+    import fullmag as fm
+
+    problem = fm.Problem(
+        name="exchange_demag_zeeman",
+        magnets=[fm.Ferromagnet(
+            name="film",
+            geometry=fm.Box(size=(128e-9, 64e-9, 4e-9), name="film"),
+            material=fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5),
+            m0=fm.init.random(seed=7),
+        )],
+        energy=[fm.Exchange(), fm.Demag(), fm.Zeeman(B=(0.0, 0.0, 0.05))],
+        study=fm.TimeEvolution(
+            dynamics=fm.LLG(fixed_timestep=1e-13),
+            outputs=[
+                fm.SaveField("m",        every=50e-12),
+                fm.SaveScalar("E_total", every=10e-12),
+            ],
+        ),
+        discretization=fm.DiscretizationHints(fdm=fm.FDM(cell=(4e-9, 4e-9, 4e-9))),
+    )
+
+    result = fm.Simulation(problem, backend="fdm").run(until=5e-10)
+    ```
+  </Tab>
+  <Tab title="Relaxation">
+    ```python
+    import fullmag as fm
+
+    problem = fm.Problem(
+        name="exchange_relax",
+        magnets=[fm.Ferromagnet(
+            name="strip",
+            geometry=fm.Box(size=(200e-9, 20e-9, 5e-9), name="strip"),
+            material=fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5),
+            m0=fm.init.random(seed=42),
+        )],
+        energy=[fm.Exchange()],
+        study=fm.Relaxation(
+            algorithm="llg_overdamped",
+            torque_tolerance=5e-2,
+            energy_tolerance=1e-21,
+            max_steps=50_000,
+            dynamics=fm.LLG(fixed_timestep=1e-13),
+            outputs=[
+                fm.SaveField("m",    every=100e-12),
+                fm.SaveScalar("E_ex",every=10e-12),
+            ],
+        ),
+        discretization=fm.DiscretizationHints(fdm=fm.FDM(cell=(2e-9, 2e-9, 5e-9))),
+    )
+
+    result = fm.Simulation(problem, backend="fdm").run(until=2e-9)
+    ```
+  </Tab>
+</Tabs>

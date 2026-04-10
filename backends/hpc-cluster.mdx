@@ -1,0 +1,175 @@
+---
+title: 'Run Fullmag on HPC clusters'
+description: 'HPC execution model, SLURM launch templates, environment variables, build profiles, container packaging, and provenance requirements for cluster runs.'
+---
+
+HPC execution in Fullmag is not a separate product mode. The same Python script, the same `fullmag` launcher, and the same session/run model work on a compute node as on a local workstation. What changes is the execution target and dispatch path.
+
+## Execution model
+
+The canonical HPC assumption is **external-dispatch-first**:
+
+1. An external scheduler or workflow system (such as Microlab or SLURM) places the job and allocates the node.
+2. Fullmag runs as the node-local simulation executable.
+3. Fullmag owns problem loading, execution, artifact writing, and provenance for that task.
+
+On the compute node, the command is simply:
+
+```bash
+fullmag task.py --headless
+```
+
+Fullmag does not require a built-in orchestrator, a mandatory `submit` command, or ownership of the cluster queue lifecycle. Those belong to the external dispatch system.
+
+## What stays the same
+
+Local and HPC execution share all of the following:
+
+- Python authoring and `ProblemIR`
+- Capability checks and planner semantics
+- Session/run model and artifact naming
+- Quantity model and provenance surface
+
+The differences are execution latency, scheduler lifecycle, runtime pack resolution, and the transport used for live updates.
+
+## SLURM launch templates
+
+<CodeGroup>
+
+```bash single-node FDM
+# Single-node multi-threaded FDM
+srun --ntasks=1 --cpus-per-task=$NTHREADS fullmag task.py --headless
+```
+
+```bash multi-node MPI FDM
+# Multi-node MPI FDM
+srun --ntasks=$NRANKS --cpus-per-task=$THREADS_PER_RANK fullmag-mpi task.py --headless
+```
+
+</CodeGroup>
+
+The `--headless` flag suppresses browser bootstrap. On a compute node without a display or with a batch job that must exit cleanly, `--headless` is required.
+
+## Environment variables
+
+| Variable | Purpose | Default |
+|----------|---------|---------|
+| `FULLMAG_NUM_THREADS` | Rayon worker thread count for FDM | `0` (auto from physical cores) |
+| `FULLMAG_NUMA_NODE` | NUMA node affinity hint for Rayon pool | unset |
+| `FULLMAG_FFT_BACKEND` | FFT backend: `rustfft`, `fftw`, `mkl` | `rustfft` |
+| `OMP_NUM_THREADS` | OpenMP thread count for MFEM/hypre | inherited |
+| `OMP_PLACES` | Thread placement policy | inherited |
+| `OMP_PROC_BIND` | Thread binding policy | inherited |
+
+### Recommended settings for a NUMA-aware single-node FDM run
+
+```bash
+export FULLMAG_NUM_THREADS=$SLURM_CPUS_PER_TASK
+export FULLMAG_FFT_BACKEND=fftw
+export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+export OMP_PLACES=cores
+export OMP_PROC_BIND=close
+
+srun --ntasks=1 --cpus-per-task=$SLURM_CPUS_PER_TASK fullmag task.py --headless
+```
+
+## CPU binding policy
+
+| Worker | Binding |
+|--------|---------|
+| Rayon (FDM) | One thread per physical core, bound to core |
+| MFEM/hypre (FEM) | Inherit from `OMP_PLACES=cores` + `OMP_PROC_BIND=close` |
+| MPI ranks | One per NUMA domain, `--bind-to socket` |
+
+## HPC build profiles
+
+| Profile | Contents |
+|---------|----------|
+| `fullmag-cpu-reference` | Rust engine only, sequential, no MPI |
+| `fullmag-fdm-cpu-hpc` | Rust FDM + Rayon + threaded FFT + NUMA |
+| `fullmag-fem-cpu-native` | MFEM-native CPU (hypre, libCEED) |
+| `fullmag-fem-gpu-native` | MFEM-native GPU (CUDA, libCEED-CUDA) |
+| `fullmag-mpi` | Distributed: MPI + distributed FFT |
+
+### Build matrix dependencies
+
+| Dependency | Required by |
+|------------|-------------|
+| Rust toolchain (see `rust-toolchain.toml`) | All profiles |
+| CMake ≥ 3.20 | All profiles with native backends |
+| MFEM + hypre + libCEED | `fullmag-fem-cpu-native`, `fullmag-fem-gpu-native` |
+| MPI implementation (OpenMPI or MPICH) | `fullmag-mpi` |
+| FFT backend: rustfft (default), FFTW, MKL | All FDM profiles |
+| BLAS/LAPACK | Optional; for dense kernels in FEM |
+| CUDA toolkit | `fullmag-fem-gpu-native` |
+
+## Container packaging
+
+Fullmag supports two container forms for HPC deployment.
+
+<Tabs>
+  <Tab title="Docker / OCI">
+    The production-style FEM GPU runtime container is defined in `docker/fem-gpu/Dockerfile` and exposed through `compose.yaml`.
+
+    ```bash
+    # Build
+    make fem-gpu-build
+    # or:
+    just build fem-gpu-runtime
+
+    # Verify
+    make fem-gpu-check
+    make fem-gpu-test
+    ```
+
+    The image contains CUDA toolkit, MFEM, libCEED, hypre, and Rust nightly. It is the canonical build and CI verification path for the FEM GPU backend.
+  </Tab>
+  <Tab title="Apptainer / Singularity">
+    For HPC sites that require HPC-native container flows, the preferred form is an Apptainer (Singularity) image. The launcher can translate the canonical runtime family into the appropriate site realization:
+
+    - local OCI image on workstations
+    - Apptainer image on cluster A
+    - site-installed module pack on cluster B
+
+    The session and provenance model describes the resolved runtime honestly regardless of the underlying form.
+
+    ```bash
+    # Export the runtime bundle from the Docker container
+    just build fem-gpu-runtime-host
+
+    # The bundle under .fullmag/runtimes/fem-gpu-host/
+    # can be converted to an Apptainer image at the site.
+    ```
+  </Tab>
+</Tabs>
+
+## Session lifecycle on HPC
+
+In the external-dispatch-first model, a node-local Fullmag task begins directly at:
+
+1. `starting`
+2. `loading_script`
+3. `validating`
+4. `planning`
+5. `running`
+
+Fullmag does not own the `queued` or `submitting` states — those belong to the external scheduler. When scheduler-aware metadata is available (job ID, partition, node allocation), it is recorded in provenance but managed by the dispatch layer.
+
+## Provenance requirements
+
+Every HPC run records at minimum:
+
+- Target cluster ID and scheduler type
+- Scheduler job ID and queue/partition
+- Requested vs. actual GPU allocation
+- Node type and accelerator type
+- Runtime image or module identity and container digest
+- CUDA driver/runtime versions when applicable
+- MFEM/libCEED/hypre runtime identifiers when applicable
+- Stage-in and stage-out paths or object-store IDs
+
+This information is queryable through run metadata and appears in the artifact provenance bundle.
+
+<Note>
+The browser control room is expected to run on the user workstation or external control system side, not on the compute node. Compute nodes do not own browser lifecycle. Live updates on HPC may be polling- or event-driven depending on site constraints, and field payload streaming may be less direct than on localhost.
+</Note>

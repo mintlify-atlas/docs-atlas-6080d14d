@@ -1,0 +1,143 @@
+---
+title: "Artifacts API: field data and run outputs"
+description: "Access field frames, scalar traces, OVF files, and provenance bundles produced by Fullmag simulations via the artifacts endpoints."
+---
+
+Every Fullmag run writes output files — magnetization snapshots, scalar time series, dispersion data, and provenance metadata — to an artifact directory under `.fullmag/local-live/`. The HTTP API exposes these artifacts so the control room and external tools can read them without touching the filesystem directly.
+
+## Artifact kinds
+
+| Kind | Extension | Contents |
+|------|-----------|----------|
+| `json` | `.json` | Provenance bundles, problem summaries, IR snapshots |
+| `csv` | `.csv` | Scalar traces, eigen-dispersion data |
+| `zarr` | `.zarr/` | Multi-dimensional field arrays (magnetization snapshots) |
+| `h5` | `.h5` | HDF5 field data |
+| `ovf` | `.ovf` | OOMMF Vector Field format for magnetization frames |
+| `file` | other | Auxiliary outputs |
+
+<Note>
+Artifact paths are always relative to the session's artifact root directory. Absolute paths and `..` traversal are rejected.
+</Note>
+
+## List artifacts
+
+```
+GET /v1/live/current/artifacts
+```
+
+Returns all artifact entries in the current live workspace, sorted by path.
+
+**Response**
+
+```json
+[
+  { "path": "m_000000.ovf", "kind": "ovf" },
+  { "path": "scalars.csv", "kind": "csv" },
+  { "path": "magnetization.zarr", "kind": "zarr" },
+  { "path": "provenance.json", "kind": "json" }
+]
+```
+
+<ResponseField name="path" type="string">
+  Relative path to the artifact file or directory within the session artifact root.
+</ResponseField>
+
+<ResponseField name="kind" type="string">
+  File type: `json`, `csv`, `zarr`, `h5`, `ovf`, or `file`.
+</ResponseField>
+
+## Download an artifact
+
+```
+GET /v1/live/current/artifact?path=<relative-path>
+```
+
+Downloads a single artifact file by its relative path.
+
+<ParamField query="path" type="string" required>
+  Relative path to the artifact, as returned by the list endpoint. Must not be absolute or contain `..`.
+</ParamField>
+
+**Example**
+
+```bash
+curl http://localhost:8080/v1/live/current/artifact?path=scalars.csv
+```
+
+## Scalar traces
+
+Scalar output directives (`SaveScalar`) write time-series data to CSV format. Each row contains the simulation time and the requested scalar quantity.
+
+```python
+fm.SaveScalar("E_ex", every=10e-12),
+fm.SaveScalar("E_demag", every=10e-12),
+```
+
+The resulting CSV has columns: `time`, followed by each saved scalar name.
+
+## Eigen-dispersion data
+
+When running `Eigenmodes` studies, Fullmag writes dispersion data as a CSV with six columns:
+
+<ResponseField name="mode_index" type="uint32">
+  Zero-based mode index.
+</ResponseField>
+
+<ResponseField name="kx" type="float64">
+  Wavevector x-component [rad/m].
+</ResponseField>
+
+<ResponseField name="ky" type="float64">
+  Wavevector y-component [rad/m].
+</ResponseField>
+
+<ResponseField name="kz" type="float64">
+  Wavevector z-component [rad/m].
+</ResponseField>
+
+<ResponseField name="frequency_hz" type="float64">
+  Mode frequency in Hz.
+</ResponseField>
+
+<ResponseField name="angular_frequency_rad_per_s" type="float64">
+  Angular frequency ω = 2πf [rad/s].
+</ResponseField>
+
+## Provenance bundle
+
+Every run writes a `provenance.json` artifact containing the full reproducibility record:
+
+```json
+{
+  "script_language": "python",
+  "api_version": "0.1.0",
+  "serializer_version": "0.1.0",
+  "entrypoint_kind": "script",
+  "source_hash": "sha256:...",
+  "backend_revision": "...",
+  "resolved_backend": "fdm_cpu_hpc",
+  "execution_mode": "strict",
+  "precision": "double"
+}
+```
+
+## Output directive reference
+
+Configure what gets written to the artifact directory using output directives in your study:
+
+```python
+fm.TimeEvolution(
+    until=2e-9,
+    dynamics=fm.LLG(fixed_timestep=1e-13),
+    outputs=[
+        fm.SaveField("m", every=100e-12),       # magnetization snapshots
+        fm.SaveField("H_ex", every=100e-12),    # exchange field snapshots
+        fm.SaveScalar("E_ex", every=10e-12),    # exchange energy time series
+        fm.SaveScalar("E_demag", every=10e-12), # demag energy time series
+        fm.Snapshot("m", at=[1e-9, 2e-9]),      # snapshots at specific times
+    ],
+)
+```
+
+See [Study types](/api/study-types) for the full output directive API.

@@ -1,0 +1,244 @@
+---
+title: "Demagnetization: dipolar self-interaction"
+description: "Magnetostatic self-interaction, FFT-based Newell tensor convolution for FDM, FEM scalar-potential approach, open-boundary padding, and the fm.Demag() API."
+---
+
+The demagnetizing field — also called the stray field or dipolar self-interaction field — arises
+from the long-range magnetostatic interaction of the magnetization distribution with itself. It
+is the most computationally expensive micromagnetic field contribution and dominates the behavior
+of flat or elongated structures through shape anisotropy. Fullmag exposes this term via a single
+user-facing object, `fm.Demag()`, which maps to different numerical realizations depending on the
+active backend.
+
+## Physical model
+
+### Magnetostatic equations
+
+The demagnetizing field `H_d` satisfies the magnetostatic Maxwell equations with no free current:
+
+```
+∇ × H_d = 0
+∇ · B   = 0
+B = μ₀ (H_d + M)
+```
+
+Because the curl vanishes, introduce a magnetic scalar potential `u`:
+
+```
+H_d = -∇u
+```
+
+Substituting into Gauss' law yields the **full-space Poisson problem**:
+
+```
+Δu = ∇ · M   in ℝ³,    u(r) → 0 as |r| → ∞
+```
+
+### Energy
+
+The magnetostatic (demagnetization) energy has two equivalent forms:
+
+```
+E_demag = (μ₀/2) ∫_ℝ³ |H_d|² dV
+        = -(μ₀/2) ∫_Ω  M · H_d dV
+```
+
+Both are non-negative. The second form is used for energy evaluation in the discrete FDM path.
+
+### Magnetic charges and dipolar kernel
+
+Defining volume and surface magnetic charges:
+
+```
+ρ_m = -∇ · M    (A/m²)
+σ_m =  M · n̂   (A/m)
+```
+
+the potential is the Coulomb-type integral over these charges. The equivalent tensor-kernel
+formulation uses
+
+```
+N_ij(r) = -∂_i ∂_j G(r),    G(r) = 1/(4π|r|)
+```
+
+giving
+
+```
+H_d(r) = -∫_Ω N(r - r') M(r') dV'
+```
+
+This continuum operator is what the FDM convolution must approximate.
+
+## Symbols and SI units
+
+| Symbol | Meaning | Unit |
+|--------|---------|------|
+| `M` | Magnetization density | A/m |
+| `Ms` | Saturation magnetization | A/m |
+| `H_d` | Demagnetizing / dipolar field | A/m |
+| `u` | Magnetic scalar potential | A |
+| `μ₀` | Vacuum permeability | N/A² |
+| `ρ_m` | Volume magnetic charge | A/m² |
+| `σ_m` | Surface magnetic charge | A/m |
+| `N_αβ` | Demag tensor component | 1/m³ |
+| `E_demag` | Demagnetization energy | J |
+
+## FDM implementation
+
+### Discrete state
+
+On a regular grid of rectangular cells each cell `p` carries a piecewise-constant magnetization:
+
+```
+M_p = Ms,p · m_p
+```
+
+Outside active cells `M = 0`. Free-surface and material-interface magnetic charges are generated
+automatically by jumps in the piecewise-constant field; no separate charge bookkeeping is needed.
+
+### Newell tensor convolution
+
+The target cell-averaged demag field is
+
+```
+H̄_d,p = -(1/|V_p|) Σ_q  N^cell_ij(p - q) · M_j,q
+```
+
+with translation-invariant cell-averaged coefficients computed from the **Newell analytic
+forms**. Only six kernel components are independent by symmetry:
+
+```
+N_xx,  N_yy,  N_zz,  N_xy,  N_xz,  N_yz
+```
+
+The diagonal self-term is **finite** after cell averaging (unlike the point-dipole kernel) and
+must be included correctly. The kernel satisfies `N_xx + N_yy + N_zz = 1` at the self-cell
+`(0,0,0)` — a useful implementation invariant.
+
+<Note>
+  Point-dipole summation is not an acceptable production discretization. It gives the wrong
+  near-field self-interaction, converges slowly with refinement, and scales as O(N²) compared
+  to O(N log N) for FFT convolution. The cell-averaged Newell tensor convolution is the only
+  correct production target.
+</Note>
+
+### FFT realization
+
+Because the kernel is translation-invariant on a regular grid, the field is computed as a
+discrete convolution via FFT:
+
+1. Build six real-space Newell kernel arrays on the padded grid.
+2. Zero-pad the magnetization arrays to at least `(2Nx, 2Ny, 2Nz)` to realize linear (not
+   circular) convolution and prevent periodic image interactions.
+3. Compute forward FFTs of the three magnetization components.
+4. Cache the kernel spectra — computed once per geometry.
+5. Multiply by the pre-computed Fourier-space demag tensor at each wavevector:
+   ```
+   Ĥ_x = -(N̂_xx M̂_x + N̂_xy M̂_y + N̂_xz M̂_z)
+   Ĥ_y = -(N̂_xy M̂_x + N̂_yy M̂_y + N̂_yz M̂_z)
+   Ĥ_z = -(N̂_xz M̂_x + N̂_yz M̂_y + N̂_zz M̂_z)
+   ```
+6. Inverse FFT and crop to the physical domain.
+7. Evaluate the demag energy as `E_demag = -(μ₀/2) Σ_i V_i M_i · H_d,i`.
+
+<Tip>
+  For the CUDA path, cuFFT plans are cached once per `(Nx, Ny, Nz, dx, dy, dz)` geometry and
+  reused across time steps. Device magnetization buffers are kept in structure-of-arrays form
+  (`Mx, My, Mz`) aligned for coalesced memory access.
+</Tip>
+
+## FEM implementation
+
+In FEM the same dipolar physics is realized through a **scalar-potential solve** on an
+unstructured mesh rather than an FFT convolution.
+
+<Tabs>
+  <Tab title="FEM scalar-potential (production path)">
+    The FEM demag solve assembles a Poisson equation for the scalar potential `u`:
+
+    ```
+    Δu = ∇ · M   in the mesh domain
+    ```
+
+    with open (Robin / Dirichlet) boundary conditions on the outer boundary of the air domain.
+    This is the intended production FEM path.
+  </Tab>
+  <Tab title="Transfer-grid (bootstrap only)">
+    The `transfer_grid` method projects the FEM magnetization onto a regular grid, runs the
+    FDM FFT demag convolution, and projects the result back. This was used as a bootstrap
+    implementation before the full Poisson solve was available. It introduces interpolation
+    error and should not be treated as a production method.
+
+    <Warning>
+      The transfer-grid FEM demag path is a bootstrap implementation only. It is not the
+      canonical FEM demag method and may be removed in a future release.
+    </Warning>
+  </Tab>
+</Tabs>
+
+## Python API
+
+`fm.Demag()` takes no arguments. Including it in the `energy` list instructs the planner to
+add the full demagnetizing field to the effective field at every time step.
+
+```python
+import fullmag as fm
+
+film = fm.Box(size=(128e-9, 64e-9, 4e-9), name="film")
+mat = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5)
+magnet = fm.Ferromagnet(
+    name="film",
+    geometry=film,
+    material=mat,
+    m0=fm.init.random(seed=7),
+)
+
+problem = fm.Problem(
+    name="exchange_demag_zeeman",
+    magnets=[magnet],
+    energy=[
+        fm.Exchange(),
+        fm.Demag(),
+        fm.Zeeman(B=(0.0, 0.0, 0.05)),
+    ],
+    study=fm.TimeEvolution(
+        dynamics=fm.LLG(fixed_timestep=1e-13),
+        outputs=[
+            fm.SaveField("H_demag", every=50e-12),
+            fm.SaveScalar("E_demag", every=10e-12),
+        ],
+    ),
+    discretization=fm.DiscretizationHints(
+        fdm=fm.FDM(cell=(4e-9, 4e-9, 4e-9)),
+    ),
+)
+
+result = fm.Simulation(problem, backend="fdm").run(until=5e-10)
+```
+
+## FDM vs FEM comparison
+
+| Aspect | FDM | FEM |
+|--------|-----|-----|
+| Discretization | Regular Cartesian grid, voxelized geometry | Unstructured tetrahedral mesh, conforming to geometry |
+| Method | Newell tensor FFT convolution | Poisson equation for scalar potential `u` |
+| Scaling | O(N log N) with cuFFT | Depends on linear solver; sparse direct or iterative |
+| Open boundaries | Zero-padding to `(2Nx, 2Ny, 2Nz)` | Outer air domain with Robin/Dirichlet conditions |
+| Kernel pre-computation | Once per geometry | N/A |
+| Staircase artifacts | Present for curved geometries | None |
+
+## Canonical output names
+
+| Name | Description |
+|------|-------------|
+| `H_demag` | Demagnetizing field vector field, A/m |
+| `E_demag` | Total demagnetization energy scalar, J |
+
+## Validation
+
+- A **uniformly magnetized ellipsoid** should reproduce the expected demagnetizing tensor relation
+  `H_demag = -N · M` within discretization error.
+- **Thin-film and long-rod** limiting cases should show the correct shape-anisotropy trend.
+- The kernel symmetry `N_αβ(r) = N_βα(r)` and parity properties (diagonal components are even
+  in all indices; off-diagonal are odd in each active index) must hold in the precomputed kernel.
+- The discrete energy `E_demag = -(μ₀/2) Σ_i V_i M_i · H_d,i` must be non-negative.

@@ -1,0 +1,285 @@
+---
+title: "LLG dynamics: time integration and relaxation"
+description: "The Gilbert-form LLG equation, Heun integrator, higher-order and adaptive-step RK methods, and three relaxation algorithms in Fullmag FDM."
+---
+
+The Landau–Lifshitz–Gilbert (LLG) equation governs the time evolution of the magnetization in a
+ferromagnet. It describes precessional motion around the effective field, damped by the Gilbert
+term that drives the magnetization toward the field direction. Fullmag supports both time-domain
+integration (precessional dynamics) and direct energy minimization (relaxation), with the Heun
+integrator as the current public-executable baseline and a roadmap for higher-order and adaptive
+methods.
+
+## The LLG equation
+
+### Gilbert form
+
+The governing equation for the reduced magnetization `m = M / Ms` (with `||m|| = 1`) is the
+**Gilbert form of LLG**:
+
+```
+dm/dt = −γ/(1 + α²) [ m × H_eff  +  α m × (m × H_eff) ]
+```
+
+The two terms have distinct physical roles:
+
+- **Precession term** `−γ m × H_eff` — magnetization orbits around the effective field at the
+  Larmor frequency. This term conserves `|m|` exactly.
+- **Damping term** `−γα/(1+α²) m × (m × H_eff)` — drives the magnetization toward `H_eff`,
+  dissipating energy at a rate proportional to `α`.
+
+The continuum dynamics satisfies `m · (dm/dt) = 0` exactly, so the flow is tangent to the
+unit sphere `|m| = 1`. Explicit numerical integrators can drift off the sphere; Fullmag
+enforces cellwise renormalization after each accepted step.
+
+### Effective field
+
+The total effective field entering the LLG equation is the sum of all active energy terms:
+
+```
+H_eff = H_ex + H_demag + H_DMI + H_ext + …
+```
+
+Each contribution is derived from the variational derivative of the corresponding energy
+functional. The effective field is always in units of A/m.
+
+### Symbols and SI units
+
+| Symbol | Meaning | Unit |
+|--------|---------|------|
+| `m` | Reduced magnetization | 1 (dimensionless) |
+| `M` | Physical magnetization | A/m |
+| `Ms` | Saturation magnetization | A/m |
+| `γ` | Gyromagnetic ratio (reduced LLG form) | m/(A·s) |
+| `α` | Gilbert damping constant | 1 (dimensionless) |
+| `H_eff` | Effective field | A/m |
+| `t` | Time | s |
+
+## Heun integrator (baseline)
+
+The reference FDM engine uses an **explicit Heun (RK2) integrator** with optional fixed
+timestep. The algorithm is:
+
+```
+1. Evaluate  k1 = f(m_n)
+2. Predict   m* = normalize(m_n + dt · k1)
+3. Evaluate  k2 = f(m*)
+4. Correct   m_{n+1} = normalize(m_n + 0.5 · dt · (k1 + k2))
+```
+
+where `f(m) = dm/dt` is the LLG right-hand side. Normalization after both the predictor and
+the corrector step controls norm drift without requiring a geometric integrator.
+
+<Note>
+  The Heun integrator is second-order accurate and provides a trustworthy reference for
+  validating future CUDA backends and higher-order methods. It is the only integrator in the
+  current public-executable FDM path.
+</Note>
+
+### Python API
+
+```python
+import fullmag as fm
+
+strip = fm.Box(size=(200e-9, 20e-9, 5e-9), name="strip")
+mat = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5)
+magnet = fm.Ferromagnet(
+    name="strip",
+    geometry=strip,
+    material=mat,
+    m0=fm.init.random(seed=42),
+)
+
+problem = fm.Problem(
+    name="exchange_relax",
+    magnets=[magnet],
+    energy=[fm.Exchange()],
+    study=fm.TimeEvolution(
+        dynamics=fm.LLG(fixed_timestep=1e-13),
+        outputs=[
+            fm.SaveField("m", every=50e-12),
+            fm.SaveScalar("E_ex", every=10e-12),
+        ],
+    ),
+    discretization=fm.DiscretizationHints(
+        fdm=fm.FDM(cell=(2e-9, 2e-9, 5e-9)),
+    ),
+)
+
+result = fm.Simulation(problem, backend="fdm").run(until=2e-9)
+```
+
+## Higher-order and adaptive integrators
+
+The planned integrator roadmap adds four families above Heun. All use the same explicit RK
+stage model:
+
+```
+Y^(j) = y_n + dt Σ_{l<j}  a_{jl} K^(l)
+K^(j) = F(Y^(j),  t_n + c_j dt)
+y_{n+1} = y_n + dt Σ_j  b_j K^(j)
+```
+
+For embedded adaptive pairs, a lower-order solution `ỹ_{n+1}` is also computed and the
+difference `e = y_{n+1} − ỹ_{n+1}` is used as a local error estimate.
+
+### Rollout order
+
+<Tabs>
+  <Tab title="SSPRK3">
+    Strong-stability-preserving RK3. Minimal higher-order upgrade over Heun; only 3 stages;
+    easy to validate. Adaptive variant uses step doubling (one full step vs two half-steps).
+    Recommended as the first FDM upgrade.
+  </Tab>
+  <Tab title="RK4">
+    Classical 4-stage, 4th-order Runge–Kutta. High-quality reference traces with strong user
+    familiarity. Adaptive variant also uses step doubling. Useful as a calibration reference
+    rather than the default.
+  </Tab>
+  <Tab title="Dormand–Prince 5(4)">
+    5(4) embedded pair with FSAL (first-same-as-last) behavior. One built-in error estimate;
+    saves one RHS evaluation on every accepted step. Recommended as the first production
+    adaptive method because in demag-heavy runs each stage may trigger one FFT-based demag
+    solve, making FSAL savings significant.
+  </Tab>
+  <Tab title="Verner 6(5)">
+    Higher-order embedded pair for accurate dynamics traces and benchmark-grade convergence
+    studies. More stages mean more demag evaluations; should not become the blind default
+    for large problems.
+  </Tab>
+</Tabs>
+
+### Adaptive timestep controller
+
+The local error norm at each cell is:
+
+```
+η_i = ||e_i||₂ / (atol + rtol · max(||m_i^hi||₂, 1))
+```
+
+The global metric is `η = max_i η_i`. A step is accepted when `η ≤ 1` and the post-step
+norm defect is below a configured threshold. The recommended timestep controller is:
+
+```
+dt_new = safety · dt · η^{-1/q}
+```
+
+where `q` is the estimator order (5 for DOPRI, 6 for Verner) and the growth ratio is clamped
+to `[0.2, 5.0]`.
+
+### Planned Python API extension
+
+```python
+fm.LLG(
+    integrator="dopri54",       # or "heun", "ssprk3", "rk4", "verner65"
+    fixed_timestep=None,
+    adaptive=fm.AdaptiveTimestep(
+        atol=1e-5,
+        rtol=1e-4,
+        dt_initial=1e-15,
+        dt_min=1e-18,
+        dt_max=1e-11,
+        safety=0.9,
+        growth_limit=5.0,
+        shrink_limit=0.2,
+        norm_tol=1e-6,
+    ),
+)
+```
+
+## Relaxation algorithms
+
+Relaxation drives the system to an energy minimum without time-domain accuracy constraints. It
+is faster than full LLG dynamics for finding equilibrium states. Fullmag implements three
+algorithms, all converging to the same zero-torque criterion:
+
+```
+m_i × H_eff,i = 0   ∀i
+```
+
+### Algorithm A — Overdamped LLG
+
+Disables the precession term and runs the pure-damping projection:
+
+```
+dm/dt = −(γ / (1 + α²)) · α · m × (m × H_eff)
+```
+
+This reuses the existing time-integration pipeline. Reported time is an execution-control
+quantity, not a physically meaningful evolution time. Convergence is monitored via the maximum
+torque estimate:
+
+```
+τ_max ≈ ((1 + α²) / (γ α)) · max_i ||dm_i/dt||
+```
+
+### Algorithm B — Projected Gradient with Barzilai–Borwein steps (BB)
+
+Steepest descent on the product manifold `(S²)^N` with adaptive step sizes from the
+Barzilai–Borwein method. Each iteration:
+
+1. Compute tangent-space gradient `g_i = −P_{m_i} H_eff,i` where `P_{m} = I − m m^T`.
+2. Armijo backtracking line search to guarantee monotone energy decrease.
+3. Accept step via cellwise normalization (retraction).
+4. Update the BB step size by alternating between:
+
+```
+λ_BB1 = <s, s> / <s, y>
+λ_BB2 = <s, y> / <y, y>
+```
+
+where `s = m^{n+1} − m^n` and `y = g^{n+1} − g^n`. Step sizes are clamped to
+`[10⁻¹⁵, 10⁻³]`.
+
+### Algorithm C — Nonlinear Conjugate Gradient (Polak–Ribière+)
+
+Extends steepest descent with a conjugate search direction for superlinear convergence near
+minima. Key features:
+
+- **Polak–Ribière+** update coefficient with automatic restart when `β < 0`.
+- **Projection vector transport** from one tangent space to the next.
+- **Periodic restart** every 50 iterations to prevent direction drift.
+- **Armijo backtracking** along the conjugate direction.
+
+### Convergence criteria
+
+All three algorithms use the same stopping tests:
+
+| Criterion | Formula | Default |
+|-----------|---------|---------|
+| Torque tolerance | `τ_max ≤ ε_τ` | 10⁻⁴ A/m |
+| Energy tolerance | `|E_n − E_{n-1}| ≤ ε_E` | optional |
+| Max iterations | `n ≥ n_max` | 50 000 |
+
+### Python API
+
+```python
+fm.Relaxation(
+    algorithm="projected_gradient_bb",   # or "llg_overdamped", "nonlinear_cg"
+    torque_tolerance=1e-4,               # A/m
+    energy_tolerance=1e-10,              # J (optional)
+    max_steps=50_000,
+    dynamics=fm.LLG(fixed_timestep=1e-13),
+    outputs=[
+        fm.SaveField("m", every=100e-12),
+        fm.SaveScalar("E_ex", every=10e-12),
+    ],
+)
+```
+
+<Tip>
+  For large problems the dominant cost is the FFT-based demagnetization solve. NCG requires
+  fewer field evaluations per converged step than BB, which in turn requires fewer than
+  overdamped LLG. Prefer NCG or BB for demag-heavy problems where each iteration is expensive.
+</Tip>
+
+## Study types
+
+Fullmag has two top-level study types for magnetization dynamics:
+
+| Study type | Python class | Purpose |
+|------------|-------------|---------|
+| Time evolution | `fm.TimeEvolution(...)` | Physically meaningful time-domain dynamics with energy and field outputs at scheduled times |
+| Relaxation | `fm.Relaxation(...)` | Energy minimization to find an equilibrium state, not a time trace |
+
+Both share the same `fm.LLG(...)` dynamics object and the same output directive syntax.

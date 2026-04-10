@@ -1,0 +1,141 @@
+---
+title: "Python DSL: authoring micromagnetic simulations"
+description: "Fullmag's embedded Python DSL is the single canonical scripting surface for describing, running, and exporting micromagnetic problems."
+---
+
+The Fullmag Python DSL (`fullmag` package) is the only canonical scripting interface for defining micromagnetic problems. Every simulation — whether authored interactively in the browser control room, launched from the CLI, or run inside a Jupyter notebook — ultimately lowers to the same canonical `ProblemIR` representation. This means a script you write today can run on a CPU reference engine, a CUDA-accelerated GPU, or an FEM solver without any changes to the authoring code.
+
+## Architecture overview
+
+The DSL is divided into three layers that correspond to the three concerns of any simulation workflow.
+
+<Steps>
+  <Step title="Model layer">
+    Describes the physics of the problem: geometry shapes, materials, ferromagnets, energy terms, and discretization hints. Everything here is a plain Python dataclass that serializes to `ProblemIR` via `.to_ir()`.
+  </Step>
+  <Step title="Study layer">
+    Specifies what computation to perform: a `TimeEvolution`, `Relaxation`, or `Eigenmodes` study, together with the output directives (`SaveField`, `SaveScalar`, `Snapshot`, etc.) that control what data is written to disk.
+  </Step>
+  <Step title="Runtime layer">
+    Binds a `Problem` to execution. The `Simulation` class drives serialization, Rust validation, backend dispatch, and returns a `Result` object with step statistics and artifact paths.
+  </Step>
+</Steps>
+
+## Execution flow
+
+```
+Python DSL
+    │
+    ▼
+Problem.to_ir()          ← pure Python serialization to ProblemIR dict
+    │
+    ▼
+Rust validation          ← crates/fullmag-ir normalizes & checks the IR
+    │
+    ▼
+Planner                  ← crates/fullmag-plan selects backend / runtime
+    │
+    ▼
+Backend dispatch         ← FDM (CPU/CUDA), FEM, or Hybrid solver
+    │
+    ▼
+Result                   ← status, step stats, artifact paths
+```
+
+No solver-internal concepts (CUDA pointers, MFEM objects, grid indices) ever surface in the Python API. The DSL is deliberately backend-neutral so that execution selection remains an explicit policy choice rather than an authoring-time decision.
+
+## Two authoring styles
+
+Fullmag exposes the same semantic model through two API surfaces.
+
+<Tabs>
+  <Tab title="Class-based OOP API">
+    Build a `Problem` object explicitly. Best for scripts you want to import, test, or version-control as reusable components.
+
+    ```python
+    import fullmag as fm
+
+    strip = fm.Box(size=(200e-9, 20e-9, 5e-9), name="strip")
+    mat   = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5)
+    magnet = fm.Ferromagnet(name="strip", geometry=strip, material=mat,
+                            m0=fm.init.random(seed=42))
+
+    problem = fm.Problem(
+        name="exchange_relax",
+        magnets=[magnet],
+        energy=[fm.Exchange()],
+        study=fm.Relaxation(
+            algorithm="llg_overdamped",
+            torque_tolerance=5e-2,
+            outputs=[fm.SaveField("m", every=100e-12)],
+        ),
+        discretization=fm.DiscretizationHints(fdm=fm.FDM(cell=(2e-9, 2e-9, 5e-9))),
+    )
+
+    result = fm.Simulation(problem, backend="fdm").run(until=2e-9)
+    ```
+  </Tab>
+  <Tab title="Flat scripting API (mumax-style)">
+    Use module-level functions that mirror mumax3's scripting ergonomics. The `fm.study()` context collects all configuration imperatively and assembles the same underlying `Problem` object at execution time.
+
+    ```python
+    import fullmag as fm
+
+    study = fm.study("nanoflower")
+    study.engine("fem")
+    study.device("cuda:0", precision="double")
+    study.universe(mode="auto", size=(400e-9, 400e-9, 20e-9))
+
+    flower = fm.geometry(
+        fm.ImportedGeometry(source="nanoflower.stl", units="nm"),
+        name="nanoflower",
+    )
+    flower.Ms    = 752e3
+    flower.Aex   = 15.5e-12
+    flower.alpha = 0.1
+    flower.m     = fm.random(seed=1)
+    flower.mesh(hmax=20e-9, order=1).build()
+
+    study.b_ext(0.1, theta=0, phi=0)
+    study.solver(max_error=1e-6, integrator="rk45")
+    study.tableautosave(1e-13)
+    study.relax(tol=1e-6, algorithm="llg_overdamped")
+    study.run(1e-9)
+    ```
+  </Tab>
+</Tabs>
+
+Both styles produce the same `ProblemIR`. You can mix them in a single project: use the class-based API for library code and the flat API for quick exploratory scripts.
+
+<Note>
+  The browser control room can read and export either style. Simulations configured interactively in the UI are always exportable as canonical Python DSL scripts.
+</Note>
+
+## How Python objects serialize to ProblemIR
+
+Every model object implements a `.to_ir()` method that returns a plain dictionary. `Problem.to_ir()` assembles the complete IR document, attaches geometry assets (FDM grids or FEM meshes), and embeds runtime metadata before handing the document to the Rust validation layer.
+
+```python
+problem.to_ir(
+    requested_backend=fm.BackendTarget.FDM,
+    execution_mode=fm.ExecutionMode.STRICT,
+    execution_precision=fm.ExecutionPrecision.DOUBLE,
+)
+# → {"ir_version": "0.2.0", "problem_meta": {...}, "geometry": {...}, ...}
+```
+
+The IR document is versioned (`ir_version`, `script_api_version`, `serializer_version`) so that older scripts remain compatible as the schema evolves.
+
+## Layer reference
+
+<CardGroup cols={3}>
+  <Card title="Model layer" icon="cube" href="/python-dsl/model-layer">
+    Geometry, Material, Ferromagnet, energy terms, and DiscretizationHints.
+  </Card>
+  <Card title="Study layer" icon="flask" href="/python-dsl/study-layer">
+    TimeEvolution, Relaxation, Eigenmodes, and output directives.
+  </Card>
+  <Card title="Runtime layer" icon="play" href="/python-dsl/runtime-layer">
+    Simulation, BackendTarget, Result, and load_problem_from_script.
+  </Card>
+</CardGroup>

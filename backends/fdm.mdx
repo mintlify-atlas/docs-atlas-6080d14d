@@ -1,0 +1,158 @@
+---
+title: 'FDM backend: finite-difference execution'
+description: 'FDM profiles, cell size via DiscretizationHints, available energy terms, threading and FFT environment variables, and the production acceptance matrix.'
+---
+
+The finite-difference method (FDM) backend discretizes the magnetic domain onto a regular Cartesian grid. In Fullmag, FDM is the primary execution path for CPU and CUDA GPU workloads. It is the most mature backend and the default when `backend="auto"` is requested during bootstrap planning.
+
+## FDM profiles
+
+Fullmag exposes two FDM dispatch names with distinct performance characteristics.
+
+| Dispatch name | Description | Use case |
+|---------------|-------------|----------|
+| `fdm_cpu_reference` | Rust sequential implementation, double precision | Validation, regression testing, debugging |
+| `fdm_cpu_hpc` | Rust production (SoA memory layout, Rayon thread pool, threaded FFT, NUMA-aware) | HPC nodes, workstation multi-core runs |
+
+The reference backend is the trusted baseline. Use it when you need reproducibility over throughput or when diagnosing a numerical discrepancy. The HPC backend shares the same physics and produces identical results within floating-point rounding, but is designed for maximum sustained throughput across multi-core and multi-socket hardware.
+
+## Cell size configuration
+
+FDM discretization is controlled through `DiscretizationHints(fdm=FDM(...))` on the `Problem`.
+
+### Simple uniform cell
+
+```python
+import fullmag as fm
+
+problem = fm.Problem(
+    name="exchange_relax",
+    magnets=[magnet],
+    energy=[fm.Exchange(), fm.Demag(), fm.Zeeman(B=(0.0, 0.0, 0.05))],
+    study=fm.Relaxation(outputs=[fm.SaveScalar("E_total", every=10e-12)]),
+    discretization=fm.DiscretizationHints(
+        fdm=fm.FDM(cell=(4e-9, 4e-9, 4e-9)),
+    ),
+)
+```
+
+### Per-magnet grids for multilayer problems
+
+For problems with multiple ferromagnets at different scales, each body can use an independent native grid:
+
+```python
+discretization=fm.DiscretizationHints(
+    fdm=fm.FDM(
+        default_cell=(4e-9, 4e-9, 1e-9),
+        per_magnet={
+            "free": fm.FDMGrid(cell=(2e-9, 2e-9, 1e-9)),
+            "ref":  fm.FDMGrid(cell=(4e-9, 4e-9, 1e-9)),
+        },
+        demag=fm.FDMDemag(
+            strategy="multilayer_convolution",
+            mode="two_d_stack",
+            common_cells_xy=(512, 512),
+        ),
+    ),
+)
+```
+
+`FDM(cell=...)` is a backward-compatible alias for `FDM(default_cell=...)`.
+
+## Available energy terms
+
+The following energy terms are public-executable on the FDM backend:
+
+| Term | Status | Notes |
+|------|--------|-------|
+| `Exchange` | public-executable | CPU 6-point stencil |
+| `Demag` | public-executable | Newell tensor FFT; multilayer convolution for eligible z-stacks |
+| `Zeeman` | public-executable | Planner normalizes `B` to `H_ext` in A/m |
+| `InterfacialDMI` | semantic-only | Not numerically implemented |
+| `BulkDMI` | semantic-only | Not numerically implemented |
+| `Magnetoelastic` | internal-reference | Small-strain coupling; not yet wired to `Simulation.run()` |
+
+## Selecting the FDM backend from Python
+
+```python
+import fullmag as fm
+
+film = fm.Box(size=(128e-9, 64e-9, 4e-9), name="film")
+mat = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5)
+magnet = fm.Ferromagnet(
+    name="film",
+    geometry=film,
+    material=mat,
+    m0=fm.init.random(seed=7),
+)
+
+problem = fm.Problem(
+    name="exchange_demag_zeeman",
+    magnets=[magnet],
+    energy=[
+        fm.Exchange(),
+        fm.Demag(),
+        fm.Zeeman(B=(0.0, 0.0, 0.05)),
+    ],
+    study=fm.TimeEvolution(
+        dynamics=fm.LLG(fixed_timestep=1e-13),
+        outputs=[
+            fm.SaveField("m", every=50e-12),
+            fm.SaveScalar("E_total", every=10e-12),
+        ],
+    ),
+    discretization=fm.DiscretizationHints(
+        fdm=fm.FDM(cell=(4e-9, 4e-9, 4e-9)),
+    ),
+)
+
+result = fm.Simulation(problem, backend="fdm").run(until=5e-10)
+```
+
+## Production acceptance matrix (E3 — FDM CPU/HPC)
+
+The following checklist items must pass before an FDM feature reaches production status:
+
+| Item | Description |
+|------|-------------|
+| B1 | Zero hot-loop allocations |
+| B2 | SoA internal state type |
+| B4 | Threaded FFT backend abstraction |
+| B8 | Multi-socket scaling infrastructure |
+| B9 | Domain decomposition + halo exchange |
+| B10 | Distributed FFT backend abstraction |
+| A0 | Benchmark suite |
+| A2 | Physics guardrails |
+
+All items above are currently satisfied for the FDM CPU/HPC production path.
+
+## Environment variables
+
+<Tabs>
+  <Tab title="Thread control">
+    | Variable | Purpose | Default |
+    |----------|---------|---------|
+    | `FULLMAG_NUM_THREADS` | Rayon worker thread count | `0` (auto-detect from physical cores) |
+
+    ```bash
+    FULLMAG_NUM_THREADS=8 fullmag task.py --backend fdm
+    ```
+
+    Setting `FULLMAG_NUM_THREADS=0` tells the Rayon thread pool to use one thread per physical core. On NUMA systems, combine this with `FULLMAG_NUMA_NODE` to bind the pool to a specific NUMA domain.
+  </Tab>
+  <Tab title="FFT backend">
+    | Variable | Values | Default |
+    |----------|--------|---------|
+    | `FULLMAG_FFT_BACKEND` | `rustfft`, `fftw`, `mkl` | `rustfft` |
+
+    ```bash
+    FULLMAG_FFT_BACKEND=fftw fullmag task.py --backend fdm
+    ```
+
+    `rustfft` is the default and requires no external libraries. `fftw` and `mkl` require the respective libraries to be installed and may improve throughput on large problems.
+  </Tab>
+</Tabs>
+
+<Tip>
+For HPC runs on NUMA systems, set `FULLMAG_NUMA_NODE` to pin the Rayon pool to a single NUMA domain. Combined with `OMP_PLACES=cores` and `OMP_PROC_BIND=close`, this avoids cross-NUMA memory traffic for the demag FFT convolution.
+</Tip>

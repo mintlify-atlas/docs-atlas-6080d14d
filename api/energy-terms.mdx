@@ -1,0 +1,353 @@
+---
+title: "Energy terms: exchange, demag, DMI, and more"
+description: "All Fullmag energy term classes: Exchange, Demag, Zeeman, InterfacialDMI, BulkDMI, UniaxialAnisotropy, CubicAnisotropy, ThermalNoise, and Magnetoelastic."
+---
+
+Energy terms are passed as a list to `Problem(energy=[...])`. Each term is an immutable frozen
+dataclass that serializes to a tagged entry in the `energy_terms` array of `ProblemIR`. The backend
+planner decides which energy terms are executable on the chosen path; terms that are not yet
+supported on the selected backend return an explicit planning error rather than silently ignoring
+the request.
+
+All energy term classes are importable directly from `fullmag` (e.g. `fm.Exchange()`).
+
+---
+
+## `Exchange`
+
+Symmetric exchange coupling, also called the Heisenberg exchange stiffness interaction. Requires
+`Material.A` to be set.
+
+```python
+fm.Exchange()
+```
+
+No parameters. The stiffness constant A is read from the magnet's `Material`.
+
+IR: `{ "kind": "exchange" }`
+
+**Backend support:** FDM (CPU reference, CUDA). FEM.
+
+---
+
+## `Demag`
+
+Magnetostatic (dipolar) demagnetization field with open boundary conditions. Computes the long-
+range stray field using a convolution-based approach for FDM or a Poisson solver for FEM.
+
+```python
+fm.Demag()
+fm.Demag(realization="transfer_grid")   # explicit FDM strategy
+fm.Demag(realization="poisson_robin")   # FEM open-boundary (Robin BC)
+```
+
+<ParamField path="realization" type="str | None" default="None">
+  Backend-specific demag strategy. `None` selects `"auto"` (planner chooses).
+
+  | Value                | Description                                       |
+  |----------------------|---------------------------------------------------|
+  | `None` / `"auto"`    | Planner selects best available strategy           |
+  | `"transfer_grid"`    | FDM FFT-based demag on a common convolution grid  |
+  | `"poisson_dirichlet"`| FEM Poisson with Dirichlet airbox BC              |
+  | `"poisson_robin"`    | FEM Poisson with Robin (open) BC                  |
+
+  Legacy aliases `"poisson_airbox"` and `"airbox_robin"` are accepted and normalized to their
+  canonical names at construction time.
+</ParamField>
+
+IR:
+
+```json
+{ "kind": "demag", "realization": "auto" }
+```
+
+**Backend support:** FDM (CPU reference, CUDA). FEM (Poisson path). Both backends handle the open-
+boundary condition; no explicit airbox geometry is required.
+
+---
+
+## `Zeeman`
+
+Uniform external applied field. The field is constant in space and time; for time-varying fields
+see `OerstedCylinder`.
+
+```python
+fm.Zeeman(B=(0.0, 0.0, 0.05))   # 50 mT along z
+```
+
+<ParamField path="B" type="tuple[float, float, float]" required>
+  Applied flux density vector in Tesla. All three components are required. The field is applied
+  uniformly to every cell or node in the simulation domain.
+</ParamField>
+
+IR: `{ "kind": "zeeman", "B": [0.0, 0.0, 0.05] }`
+
+**Backend support:** FDM (CPU reference, CUDA). FEM. Executable in the current Phase 1 reference
+path.
+
+---
+
+## `InterfacialDMI`
+
+Interfacial Dzyaloshinskii–Moriya interaction (iDMI), arising from broken inversion symmetry at a
+heavy-metal/ferromagnet interface. Stabilizes Néel-type skyrmions and chiral domain walls.
+
+```python
+fm.InterfacialDMI(D=3e-3)                              # isotropic, D > 0 [J/m²]
+fm.InterfacialDMI(D=3e-3, interface_normal=(0, 0, 1))  # explicit interface normal
+```
+
+<ParamField path="D" type="float" required>
+  DMI constant in J/m². Must be positive. Sign convention: positive D stabilizes right-handed
+  Néel chirality for a top interface.
+</ParamField>
+
+<ParamField path="interface_normal" type="tuple[float, float, float] | None" default="None">
+  Interface normal unit vector. When `None`, the backend infers the normal direction from the
+  geometry (typically z). FEM strict-mode planners may require this to be set explicitly.
+</ParamField>
+
+IR:
+
+```json
+{
+  "kind": "interfacial_dmi",
+  "D": 0.003,
+  "interface_normal": [0.0, 0.0, 1.0]
+}
+```
+
+**Backend support:** FDM (planned). FEM (planned). Currently semantic-only on the CPU reference path.
+
+---
+
+## `BulkDMI`
+
+Bulk (Bloch-type) Dzyaloshinskii–Moriya interaction arising from bulk inversion asymmetry (e.g.
+B20 materials such as FeGe, MnSi). Stabilizes Bloch-type skyrmions.
+
+```python
+fm.BulkDMI(D=1.5e-3)   # [J/m²]
+```
+
+<ParamField path="D" type="float" required>
+  Bulk DMI constant in J/m². Must be positive.
+</ParamField>
+
+IR: `{ "kind": "bulk_dmi", "D": 0.0015 }`
+
+**Backend support:** Semantic-only in current release.
+
+---
+
+## `UniaxialAnisotropy`
+
+Uniaxial magnetocrystalline anisotropy energy. The energy density is:
+
+```
+e = Ku1 · sin²(θ) + Ku2 · sin⁴(θ)
+```
+
+where θ is the angle between the magnetization and the easy axis.
+
+```python
+fm.UniaxialAnisotropy(ku1=0.5e6)                          # easy axis along +z (default)
+fm.UniaxialAnisotropy(ku1=0.5e6, axis=(1.0, 0.0, 0.0))   # easy axis along +x
+fm.UniaxialAnisotropy(ku1=-0.2e6)                         # easy-plane (negative Ku1)
+```
+
+<ParamField path="ku1" type="float" required>
+  First-order uniaxial anisotropy constant in J/m³. Positive → easy axis, negative → easy plane.
+</ParamField>
+
+<ParamField path="ku2" type="float" default="0.0">
+  Second-order uniaxial anisotropy constant in J/m³. Used to model first-order spin reorientation
+  transitions.
+</ParamField>
+
+<ParamField path="axis" type="tuple[float, float, float]" default="(0.0, 0.0, 1.0)">
+  Easy-axis direction (unit vector).
+</ParamField>
+
+IR:
+
+```json
+{
+  "kind": "uniaxial_anisotropy",
+  "ku1": 500000.0,
+  "ku2": 0.0,
+  "axis": [0.0, 0.0, 1.0]
+}
+```
+
+<Note>
+  `UniaxialAnisotropy` as an energy term is distinct from setting `Material.Ku1`. The energy-term
+  form applies to all magnets in the problem; the material-form allows per-material control.
+</Note>
+
+**Backend support:** Semantic-only as a standalone energy term. The material-level `Ku1/anisU`
+fields are consumed by the FDM backend on the planned CUDA path.
+
+---
+
+## `CubicAnisotropy`
+
+Cubic magnetocrystalline anisotropy. The energy density is:
+
+```
+e = Kc1·(α₁²α₂² + α₂²α₃² + α₃²α₁²) + Kc2·(α₁²α₂²α₃²)
+```
+
+where α₁, α₂, α₃ are direction cosines with respect to the crystal axes.
+
+```python
+fm.CubicAnisotropy(kc1=-1.2e4)
+fm.CubicAnisotropy(
+    kc1=-1.2e4,
+    kc2=0.0,
+    axis1=(1.0, 0.0, 0.0),
+    axis2=(0.0, 1.0, 0.0),
+)
+```
+
+<ParamField path="kc1" type="float" required>
+  First cubic anisotropy constant in J/m³.
+</ParamField>
+
+<ParamField path="kc2" type="float" default="0.0">
+  Second cubic anisotropy constant in J/m³.
+</ParamField>
+
+<ParamField path="kc3" type="float" default="0.0">
+  Third cubic anisotropy constant in J/m³.
+</ParamField>
+
+<ParamField path="axis1" type="tuple[float, float, float]" default="(1.0, 0.0, 0.0)">
+  First crystal axis (unit vector).
+</ParamField>
+
+<ParamField path="axis2" type="tuple[float, float, float]" default="(0.0, 1.0, 0.0)">
+  Second crystal axis (unit vector, must be perpendicular to `axis1`).
+</ParamField>
+
+IR:
+
+```json
+{
+  "kind": "cubic_anisotropy",
+  "kc1": -12000.0,
+  "kc2": 0.0,
+  "kc3": 0.0,
+  "axis1": [1.0, 0.0, 0.0],
+  "axis2": [0.0, 1.0, 0.0]
+}
+```
+
+**Backend support:** Semantic-only in current release.
+
+---
+
+## `ThermalNoise`
+
+Stochastic thermal field (Brown noise) added to the LLG effective field. The field amplitude
+follows the fluctuation-dissipation theorem:
+
+```
+σ = sqrt(2 α k_B T / (γ μ₀ Ms V Δt))
+```
+
+```python
+fm.ThermalNoise(temperature=300.0)           # 300 K, non-reproducible
+fm.ThermalNoise(temperature=300.0, seed=7)   # reproducible
+```
+
+<ParamField path="temperature" type="float" required>
+  Temperature in Kelvin. Must be positive.
+</ParamField>
+
+<ParamField path="seed" type="int | None" default="None">
+  RNG seed for reproducible thermal noise. When `None`, a time-dependent seed is used.
+</ParamField>
+
+IR:
+
+```json
+{ "kind": "thermal_noise", "temperature": 300.0, "seed": 7 }
+```
+
+**Backend support:** Semantic-only in current release. Planned for CUDA FDM path.
+
+---
+
+## `Magnetoelastic`
+
+Magnetoelastic coupling energy between a named ferromagnet and a named elastic body. Requires
+`ElasticBody`, `ElasticMaterial`, and `MagnetostrictionLaw` to be configured on the `Problem`.
+
+```python
+fm.Magnetoelastic(magnet="strip", body="substrate", law="cubic_ms")
+```
+
+<ParamField path="magnet" type="str" required>
+  Name of the `Ferromagnet` this coupling applies to.
+</ParamField>
+
+<ParamField path="body" type="str" required>
+  Name of the `ElasticBody` that drives the magnetoelastic field.
+</ParamField>
+
+<ParamField path="law" type="str" required>
+  Name of the `MagnetostrictionLaw` that relates strain to effective anisotropy.
+</ParamField>
+
+IR:
+
+```json
+{ "kind": "magnetoelastic", "magnet": "strip", "body": "substrate", "law": "cubic_ms" }
+```
+
+**Backend support:** Semantic-only in current release.
+
+---
+
+## Example: Exchange + Demag + Zeeman
+
+The most common executable combination for the CPU reference path:
+
+```python
+import fullmag as fm
+
+problem = fm.Problem(
+    name="exchange_demag_zeeman",
+    magnets=[fm.Ferromagnet(
+        name="film",
+        geometry=fm.Box(size=(128e-9, 64e-9, 4e-9), name="film"),
+        material=fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5),
+        m0=fm.init.random(seed=7),
+    )],
+    energy=[
+        fm.Exchange(),
+        fm.Demag(),
+        fm.Zeeman(B=(0.0, 0.0, 0.05)),
+    ],
+    study=fm.TimeEvolution(
+        dynamics=fm.LLG(fixed_timestep=1e-13),
+        outputs=[
+            fm.SaveField("m",       every=50e-12),
+            fm.SaveField("H_eff",   every=50e-12),
+            fm.SaveScalar("E_total",every=10e-12),
+        ],
+    ),
+    discretization=fm.DiscretizationHints(
+        fdm=fm.FDM(cell=(4e-9, 4e-9, 4e-9)),
+    ),
+)
+```
+
+<Warning>
+  `InterfacialDMI`, `BulkDMI`, `UniaxialAnisotropy` (standalone), `CubicAnisotropy`,
+  `ThermalNoise`, and `Magnetoelastic` are semantic-only in the current release. They serialize
+  correctly to `ProblemIR` and pass validation, but execution on the CPU reference runner returns
+  a planning error. Use them now to author and validate problem definitions ahead of the GPU and
+  FEM execution paths.
+</Warning>

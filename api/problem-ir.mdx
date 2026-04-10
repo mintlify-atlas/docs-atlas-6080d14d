@@ -1,0 +1,278 @@
+---
+title: "ProblemIR: canonical simulation representation"
+description: "ProblemIR is the typed IR every Fullmag simulation compiles to. Rust validates, normalizes, and dispatches backends from this single canonical document."
+---
+
+`ProblemIR` is the canonical, typed intermediate representation of a Fullmag simulation. Every
+authoring path—Python DSL script, browser control room, or programmatic API—must lower to the same
+`ProblemIR` before any backend-specific planning or execution begins. Rust owns validation,
+normalization, and capability checks; Python owns authoring. Nothing executes until `ProblemIR`
+passes Rust-side structural validation.
+
+The current IR version is **`0.2.0`**, carried in the `ir_version` field at the top level of every
+serialized problem document.
+
+## Inspecting the IR from a script
+
+Call `problem.to_ir()` on any `Problem` instance to obtain the full IR as a Python dictionary.
+You can serialize it to JSON for inspection or to pipe into external tools.
+
+```python
+import json
+import fullmag as fm
+
+problem = fm.Problem(
+    name="inspect_demo",
+    magnets=[fm.Ferromagnet(
+        name="strip",
+        geometry=fm.Box(size=(200e-9, 20e-9, 5e-9)),
+        material=fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5),
+    )],
+    energy=[fm.Exchange()],
+    study=fm.Relaxation(
+        outputs=[fm.SaveScalar("E_ex", every=10e-12)],
+    ),
+)
+
+ir = problem.to_ir()
+print(json.dumps(ir, indent=2))
+```
+
+`Simulation.to_ir()` is equivalent and also accepts `script_source=` for reproducibility hashing.
+
+## Top-level structure
+
+A serialized `ProblemIR` document has the following top-level keys:
+
+```json
+{
+  "ir_version": "0.2.0",
+  "problem_meta": { ... },
+  "geometry": { "entries": [ ... ] },
+  "geometry_assets": { ... },
+  "regions": [ ... ],
+  "materials": [ ... ],
+  "magnets": [ ... ],
+  "energy_terms": [ ... ],
+  "study": { ... },
+  "backend_policy": { ... },
+  "validation_profile": { ... }
+}
+```
+
+## IR sections
+
+### `problem_meta`
+
+Carries identity and reproducibility metadata for the simulation.
+
+<ResponseField name="name" type="string" required>
+  Human-readable problem name. Must be non-empty.
+</ResponseField>
+
+<ResponseField name="description" type="string | null">
+  Optional free-text description of the problem.
+</ResponseField>
+
+<ResponseField name="script_language" type="string" required>
+  Always `"python"` for Python-authored problems.
+</ResponseField>
+
+<ResponseField name="script_source" type="string | null">
+  Full source text of the Python script when available. Used for reproduction.
+</ResponseField>
+
+<ResponseField name="script_api_version" type="string" required>
+  Version of the Python `fullmag` package that authored the IR (e.g. `"0.2.0"`).
+</ResponseField>
+
+<ResponseField name="serializer_version" type="string" required>
+  Version of the serialization schema (e.g. `"0.2.0"`). Tracked separately from the package version.
+</ResponseField>
+
+<ResponseField name="entrypoint_kind" type="string" required>
+  How the problem was launched. Values include `"direct"`, `"flat_script"`, `"build_function"`,
+  `"problem_object"`.
+</ResponseField>
+
+<ResponseField name="source_hash" type="string | null">
+  SHA-256 hex digest of `script_source` when provided. Used for cache lookups and provenance.
+</ResponseField>
+
+<ResponseField name="runtime_metadata" type="object">
+  Bag of additional runtime state: resolved `RuntimeSelection`, domain frame bounds, mesh workflow
+  details, and `model_builder` manifest for UI round-trip.
+</ResponseField>
+
+<ResponseField name="seeds" type="array[integer]">
+  Random seeds recorded for stochastic reproducibility.
+</ResponseField>
+
+### `geometry`
+
+A list of geometry entries describing the physical shape of every magnetic body in backend-neutral
+terms. All sizes are in metres.
+
+```json
+{
+  "geometry": {
+    "entries": [
+      { "kind": "box",      "name": "film",   "size": [128e-9, 64e-9, 4e-9] },
+      { "kind": "cylinder", "name": "pillar", "radius": 50e-9, "height": 10e-9 },
+      { "kind": "imported_geometry", "name": "track",
+        "source": "track.step", "format": "step", "scale": 1.0 }
+    ]
+  }
+}
+```
+
+<ResponseField name="entries" type="array[GeometryEntryIR]" required>
+  At least one entry is required. All names must be unique.
+  Supported `kind` values: `"box"`, `"cylinder"`, `"ellipsoid"`, `"ellipse"`,
+  `"imported_geometry"`, `"difference"`, `"union"`, `"intersection"`, `"translate"`.
+</ResponseField>
+
+### `geometry_assets` (optional)
+
+Bootstrap carrier for precomputed geometry realizations (voxelized FDM grids, tetrahedral FEM
+meshes) built before planning. This is populated automatically by `Problem.to_ir()` when
+`DiscretizationHints` is provided.
+
+<ResponseField name="fdm_grid_assets" type="array">
+  Per-geometry FDM voxel grids. Each entry carries `geometry_name`, `cells [x,y,z]`,
+  `cell_size [m]`, `origin [m]`, and `active_mask` (boolean array of length `x*y*z`).
+</ResponseField>
+
+<ResponseField name="fem_mesh_assets" type="array">
+  Per-geometry FEM tetrahedral meshes. Each entry carries `geometry_name` and either an inline
+  `mesh` (`MeshIR` with nodes, elements, boundary faces) or a `mesh_source` path.
+</ResponseField>
+
+<ResponseField name="fem_domain_mesh_asset" type="object | null">
+  Optional shared-domain FEM mesh used for open-boundary demag. Carries an inline `mesh`,
+  `region_markers`, and an optional `build_report`.
+</ResponseField>
+
+### `regions`
+
+Each region binds a named magnetic body to the geometry that defines its spatial extent.
+
+<ResponseField name="name" type="string" required>
+  Region name. Referenced by `magnets[].region`.
+</ResponseField>
+
+<ResponseField name="geometry" type="string" required>
+  Name of the geometry entry from `geometry.entries`.
+</ResponseField>
+
+### `materials`
+
+Material parameters for each unique material used in the problem.
+
+<ResponseField name="name" type="string" required>
+  Material name. Referenced by `magnets[].material`.
+</ResponseField>
+
+<ResponseField name="saturation_magnetisation" type="number" required>
+  Saturation magnetisation Ms in A/m. Must be positive.
+</ResponseField>
+
+<ResponseField name="exchange_stiffness" type="number" required>
+  Exchange stiffness A in J/m. Must be positive.
+</ResponseField>
+
+<ResponseField name="damping" type="number" required>
+  Gilbert damping constant α (dimensionless). Must be non-negative.
+</ResponseField>
+
+<ResponseField name="uniaxial_anisotropy" type="number | null">
+  First-order uniaxial anisotropy constant Ku1 in J/m³.
+</ResponseField>
+
+<ResponseField name="anisotropy_axis" type="[number, number, number] | null">
+  Easy-axis direction (unit vector) for uniaxial anisotropy.
+</ResponseField>
+
+<ResponseField name="cubic_anisotropy_kc1" type="number | null">
+  First cubic anisotropy constant Kc1 in J/m³.
+</ResponseField>
+
+### `magnets`
+
+Ferromagnetic body definitions that reference regions, materials, and initial magnetization.
+
+<ResponseField name="name" type="string" required>
+  Magnet name. Must be unique across all magnets.
+</ResponseField>
+
+<ResponseField name="region" type="string" required>
+  Name of the region that spatially locates this magnet.
+</ResponseField>
+
+<ResponseField name="material" type="string" required>
+  Name of the material that provides Ms, A, α, and optional anisotropy constants.
+</ResponseField>
+
+<ResponseField name="initial_magnetization" type="InitialMagnetizationIR | null">
+  <Expandable title="Variants">
+    - `{ "kind": "uniform", "value": [mx, my, mz] }` — uniform direction (unit vector)
+    - `{ "kind": "random_seeded", "seed": 42 }` — reproducible random per-cell magnetization
+    - `{ "kind": "sampled_field", "values": [[mx, my, mz], ...] }` — per-node explicit field
+    - `{ "kind": "preset_texture", "preset_kind": "...", "params": {}, "mapping": {}, "texture_transform": {} }` — analytical texture evaluated at planning time
+  </Expandable>
+</ResponseField>
+
+### `energy_terms`
+
+List of energy contributions active in the simulation. Order does not affect physics.
+
+Each entry is a tagged object with `"kind"` discriminating the type. See
+[Energy terms](/api/energy-terms) for the full parameter reference.
+
+### `study`
+
+Canonical study intent: how the simulation should evolve or be minimized.
+
+<ResponseField name="kind" type="string" required>
+  `"time_evolution"`, `"relaxation"`, or `"eigenmodes"`.
+</ResponseField>
+
+<ResponseField name="dynamics" type="DynamicsIR" required>
+  LLG dynamics object: `gyromagnetic_ratio`, `integrator`, `fixed_timestep`, optional
+  `adaptive_timestep`.
+</ResponseField>
+
+<ResponseField name="sampling" type="SamplingIR" required>
+  Output directives. `{ "outputs": [ ... ] }` where each output is a tagged `OutputIR`.
+</ResponseField>
+
+### `backend_policy`
+
+Execution target and precision requested by the user.
+
+<ResponseField name="requested_backend" type="string" required>
+  `"auto"`, `"fdm"`, `"fem"`, or `"hybrid"`.
+</ResponseField>
+
+<ResponseField name="execution_precision" type="string" required>
+  `"double"` (default) or `"single"`. Single precision requires the CUDA FDM path.
+</ResponseField>
+
+<ResponseField name="discretization_hints" type="object | null">
+  FDM cell size, FEM order and hmax, and optional hybrid demag config.
+</ResponseField>
+
+### `validation_profile`
+
+Controls how strictly the Rust validator interprets the IR.
+
+<ResponseField name="execution_mode" type="string" required>
+  `"strict"` — only canonical, fully validated IR is accepted.
+  `"extended"` — backend-specific hint blocks are permitted.
+  `"hybrid"` — coupled with `backend = "hybrid"`.
+</ResponseField>
+
+<Note>
+  `strict` and `extended` are first-class execution semantics, not debug flags. Use `strict`
+  (the default) unless you are providing backend-specific hint overrides.
+</Note>

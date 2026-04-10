@@ -1,0 +1,259 @@
+---
+title: "FEM spin-wave eigenmodes: linearized LLG"
+description: "Linearized LLG eigenvalue problem, resonance frequencies, mode profiles, O(N³) solver limits, and the fm.Eigenmodes() study type with output directives."
+---
+
+Spin-wave spectroscopy — ferromagnetic resonance (FMR), Brillouin light scattering (BLS), and
+spin-torque FMR — is among the most widely used experimental techniques for characterizing
+magnonic devices. The eigenmode solver in Fullmag provides the theoretical counterpart: resonance
+frequencies and spatially resolved mode profiles computed directly from the linearized LLG
+equation, without running a full time-domain simulation.
+
+## Physical model
+
+### Linearization around equilibrium
+
+Start from the time-domain LLG equation for the reduced magnetization `m = M / Ms`:
+
+```
+∂m/∂t = −γμ₀ m × H_eff  +  α m × (∂m/∂t)
+```
+
+where `H_eff = H_ex + H_demag + H_ext + …` Decompose the magnetization around a static
+equilibrium `m₀(r)`:
+
+```
+m = m₀ + δm,    |δm| ≪ 1,    δm ⊥ m₀
+```
+
+Working in the **tangent plane** at each node with orthonormal basis vectors `(e₁, e₂)` such
+that `e₁ × e₂ = m₀`, the displacement `δm = u e₁ + v e₂` satisfies the linearized LLG
+(no damping):
+
+```
+∂/∂t (u, v)^T = Ω (−v, u)^T
+```
+
+where `Ω = γμ₀ H_eff^‖` is the local precession frequency from the projection of `H_eff` onto
+`m₀`.
+
+### Scalar approximation (current reference)
+
+The current CPU reference solver uses a **scalar projection** of the linearized operator. For
+each active FEM node the effective field is projected onto the equilibrium direction, yielding
+a local scalar shift `h_‖(i)`. The resulting **generalized eigenvalue problem** is:
+
+```
+K u = λ M u,    f_n = γμ₀ sqrt(λ_n) / (2π)
+```
+
+where:
+
+- `K_ij = A_ij^ex + M_ij · h_‖^{ij}` is the stiffness matrix (exchange stiffness + Zeeman/demag shift).
+- `M_ij` is the consistent FEM mass matrix.
+- `λ_n` are the eigenvalues in units of A/m.
+- `f_n` are the resonance frequencies in Hz.
+
+The problem is real symmetric and is solved via **Cholesky factorization followed by full dense
+diagonalization** (`nalgebra::SymmetricEigen`).
+
+<Warning>
+  The scalar projection yields exact frequencies only when the equilibrium `m₀` is spatially
+  uniform or nearly so. Non-uniform equilibria (vortex states, domain walls) require the full
+  2×2-block complex Herring–Kittel operator, which is deferred to a future milestone.
+</Warning>
+
+### Analytical crosscheck: Kittel formula
+
+For a uniformly magnetized geometry in an external field `H₀` (no demagnetization), the
+uniform precession frequency is:
+
+```
+f_Kittel = (γμ₀ / 2π) · H₀
+```
+
+For Permalloy (`γ = 2.211 × 10⁵` rad s⁻¹ T⁻¹) at `μ₀ H₀ = 50 mT`, this gives
+`f_Kittel ≈ 1.4 GHz`. Including the demagnetization field for a thin film magnetized
+in-plane gives the full Kittel formula:
+
+```
+f_K = (γμ₀ / 2π) · sqrt(H_x · (H_x + Ms))
+```
+
+For Py at `B = 50 mT`: `f_K ≈ 7–8 GHz`. The lowest FEM eigenfrequency must approach this
+value as the mesh is refined toward a uniform equilibrium.
+
+### Herring–Kittel dispersion
+
+For `k ≠ 0` (exchange + Zeeman, no demag), the spin-wave dispersion is:
+
+```
+ω(k) = γμ₀ sqrt(H₀ + (2A / μ₀ Ms) k²)
+```
+
+This reduces to the Kittel formula at `k = 0`. The `k`-vector parameterization is available
+via `KSamplingIR::Single` to probe individual points on the dispersion curve.
+
+## Symbols and SI units
+
+| Symbol | Meaning | Unit |
+|--------|---------|------|
+| `γ` | Gyromagnetic ratio | rad s⁻¹ T⁻¹ |
+| `μ₀` | Vacuum permeability | 4π × 10⁻⁷ T·m/A |
+| `Ms` | Saturation magnetization | A/m |
+| `A` | Exchange stiffness | J/m |
+| `α` | Gilbert damping constant | 1 (dimensionless) |
+| `H_eff` | Effective field | A/m |
+| `λ_n` | Eigenvalue of the scalar operator | A/m |
+| `f_n` | Resonance frequency | Hz |
+| `ξ_n` | Mode eigenvector (normalized) | 1 (dimensionless) |
+| `k` | Bloch wave vector | m⁻¹ |
+
+## Current solver limitations
+
+<Warning>
+  The FEM eigensolver is a CPU reference implementation. It has the following hard limitations
+  that must be understood before using it on large problems:
+</Warning>
+
+| Limitation | Detail |
+|------------|--------|
+| **Dense O(N³) eigensolver** | Uses `nalgebra::SymmetricEigen`. Practical limit is ≲ 3 000–10 000 DOF. |
+| **Scalar operator only** | Exact only for spatially uniform equilibria. Non-uniform states need the full Herring–Kittel 2×2 block. |
+| **No GPU path** | CPU reference only. ARPACK/SLEPc integration is needed for production-scale meshes. |
+| **Damping not yet exercised** | `EigenDampingPolicyIR::Include` is defined but not implemented. Complex eigenvalues are deferred. |
+| **Single-magnet only** | Multi-magnet geometries are not supported. |
+| **k-sampling** | Only `KSamplingIR::Single` is supported. Automatic Brillouin-zone paths are deferred. |
+| **FDM not available** | FDM has no native eigensolver. Use broadband time-domain FFT analysis instead (standard `TimeEvolution` study). |
+
+## FEM solver execution steps
+
+The CPU reference solver follows this pipeline:
+
+<Steps>
+  <Step title="Equilibrium materialization">
+    Build a `FemLlgProblem` with the same material and field parameters. If
+    `equilibrium_source="relax"`, run overdamped LLG to convergence (torque tolerance 10⁻⁵,
+    energy tolerance 10⁻¹²) before assembling the linearized operator.
+  </Step>
+  <Step title="Tangent-plane projection">
+    For each active FEM node compute orthonormal tangent vectors `(e₁, e₂)` from the
+    equilibrium direction `m₀`. Project the raw eigenvectors back to the full spatial field
+    after diagonalization.
+  </Step>
+  <Step title="Operator assembly">
+    Assemble the stiffness matrix `K` and mass matrix `M` from element arrays and the local
+    effective-field shift `h_‖(i)`.
+  </Step>
+  <Step title="Cholesky generalized eigensolution">
+    Factorize `M = L L^T` (Cholesky), reduce to a standard symmetric eigenvalue problem, and
+    diagonalize with `nalgebra::SymmetricEigen`. Cost is O(N³).
+  </Step>
+  <Step title="Mode normalization">
+    Normalize each eigenvector to unit L2 mass norm or unit max amplitude, controlled by the
+    `normalization` parameter.
+  </Step>
+  <Step title="Artifact serialization">
+    Write the spectrum, per-mode spatial fields (real, imaginary, amplitude, phase), and
+    optional dispersion CSV to the artifact directory.
+  </Step>
+</Steps>
+
+## Python API
+
+```python
+import fullmag as fm
+from pathlib import Path
+
+MESH_PATH = Path("assets/bench_box_fine.mesh.json")
+
+N_MODES = 10
+APPLIED_B = (0.05, 0.0, 0.0)   # 50 mT along x
+
+def build() -> fm.Problem:
+    body = fm.Box(size=(200e-9, 50e-9, 10e-9), name="body")
+    material = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5)
+    magnet = fm.Ferromagnet(
+        name="body",
+        geometry=body,
+        material=material,
+        m0=fm.init.uniform((1.0, 0.0, 0.0)),
+    )
+
+    return fm.Problem(
+        name="fem_eigenmodes",
+        magnets=[magnet],
+        energy=[
+            fm.Exchange(),
+            fm.Demag(),
+            fm.Zeeman(B=APPLIED_B),
+        ],
+        study=fm.Eigenmodes(
+            count=N_MODES,
+            target="lowest",
+            equilibrium_source="relax",
+            include_demag=True,
+            normalization="unit_l2",
+            damping_policy="ignore",
+            outputs=[
+                fm.SaveSpectrum(),
+                fm.SaveMode(indices=(0, 1, 2)),
+            ],
+        ),
+        discretization=fm.DiscretizationHints(
+            fem=fm.FEM(order=1, hmax=3e-9, mesh=str(MESH_PATH)),
+        ),
+    )
+
+problem = build()
+fm.Simulation(problem, backend="fem").run()
+```
+
+## Output directives
+
+| Directive | Description |
+|-----------|-------------|
+| `fm.SaveSpectrum()` | Writes `spectrum.json` with all computed eigenfrequencies and polarization classifications. |
+| `fm.SaveMode(indices=(0, 1, 2))` | Writes spatial mode profiles for the listed mode indices: real, imaginary, amplitude, and phase fields. |
+
+Artifact paths in the output directory:
+
+```
+artifacts/eigen/
+  spectrum.json           — full mode list with frequencies
+  modes/mode_0000.json    — spatial profile of mode 0
+  modes/mode_0001.json    — spatial profile of mode 1
+  modes/mode_0002.json    — spatial profile of mode 2
+  metadata/               — normalization and provenance
+```
+
+The canonical per-mode quantity names registered in the quantity registry are
+`mode_amplitude`, `mode_real`, `mode_imag`, and `mode_phase`.
+
+## Eigenmodes study parameters
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `count` | int | Number of modes to compute |
+| `target` | str | `"lowest"` or `"nearest"` with a target frequency |
+| `equilibrium_source` | str | `"provided"`, `"relax"`, or `"artifact"` |
+| `include_demag` | bool | Whether to include the demagnetizing field in the linearized operator |
+| `normalization` | str | `"unit_l2"` or `"unit_max_amplitude"` |
+| `damping_policy` | str | `"ignore"` (default) or `"include"` (not yet supported) |
+| `outputs` | list | Output directives: `SaveSpectrum()`, `SaveMode(indices=...)` |
+
+<Note>
+  `fm.Eigenmodes()` is only supported with `backend="fem"`. Requesting it with `backend="fdm"`
+  will result in a planning error. The equivalent FDM workflow is to excite the system with a
+  broadband (sinc or Gaussian) pulse in a `TimeEvolution` study and extract resonance
+  frequencies from the FFT of the time-averaged magnetization trace.
+</Note>
+
+## Validation
+
+| Test | Assertion |
+|------|-----------|
+| Kittel order-of-magnitude | Lowest FEM eigenfrequency for Py at 50 mT must be within a factor of 10 of `f_K ≈ 7–8 GHz`. |
+| Non-trivial modes | All computed modes must have non-zero amplitudes; frequencies must be sorted. |
+| Resolution stability | Mode frequencies must not decrease monotonically beyond the exchange-length scale as the mesh is refined. |
+| Demag lowers frequency | Including `Demag` must reduce the uniform-mode frequency relative to the exchange-only result for in-plane equilibrium. |

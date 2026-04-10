@@ -1,0 +1,103 @@
+---
+title: "Physics overview: equations and backend matrix"
+description: "A physics-first tour of the micromagnetic energy terms, dynamics, and numerical backends in Fullmag, with links to detailed per-topic sub-pages."
+---
+
+Fullmag is built around a single non-negotiable principle: every physics or numerics feature must
+be backed by a publication-style physics note before any implementation work begins. That note must
+state the governing equations, SI units, assumptions, backend interpretations, and validation
+strategy. This ensures that the Python DSL, the canonical `ProblemIR`, and all numerical backends
+stay semantically consistent with each other and with the underlying continuum physics.
+
+## What is implemented
+
+Fullmag currently covers the following micromagnetic physics:
+
+- **Exchange interaction** — ferromagnetic exchange energy and the corresponding effective field,
+  derived from the exchange stiffness constant `A` [J/m].
+- **Demagnetization (dipolar self-interaction)** — the long-range magnetostatic field arising from
+  the magnetization distribution, realized via FFT convolution on FDM grids and a scalar-potential
+  solve on FEM meshes.
+- **Zeeman field** — coupling of the magnetization to a uniform or sampled external field `H_ext`
+  [A/m], specified via `Zeeman(B=...)` in the Python API.
+- **Interfacial DMI** — chiral Dzyaloshinskii–Moriya interaction for thin-film / broken-inversion
+  symmetry geometries, with a single scalar constant `D` [J/m²] and interface axis fixed to `+z`.
+- **Bulk DMI** — isotropic cubic Lifshitz invariant (`D m·curl m`) for B20-type materials, also
+  parameterized by a scalar `D` [J/m²].
+- **LLG dynamics** — the Gilbert form of the Landau–Lifshitz–Gilbert equation with the Heun
+  integrator as the baseline and a roadmap for higher-order and adaptive-step methods.
+- **FEM spin-wave eigenmodes** — linearized LLG eigenvalue problem for computing resonance
+  frequencies and spatial mode profiles on FEM meshes.
+
+## Backend support matrix
+
+Not every energy term is executable in every backend. Fullmag distinguishes three tiers for each
+feature:
+
+| Tier | Meaning |
+|------|---------|
+| **Shared semantics** | Expressible in the Python DSL and canonical `ProblemIR`; validated by the planner. |
+| **Internal reference** | Numerically implemented in a Rust crate as a baseline, but not necessarily exposed via a public runner. |
+| **Public executable** | Fully wired end-to-end: `Simulation.run()` → plan → runner → engine → artifacts. |
+
+The table below shows the current status of each energy term across backends:
+
+| Term | FDM CPU (double) | FDM CUDA | FEM CPU |
+|------|-----------------|----------|---------|
+| Exchange | Public executable | In progress | Internal reference |
+| Demag | Public executable | In progress | Internal reference |
+| Zeeman | Public executable | In progress | Internal reference |
+| Interfacial DMI | Shared semantics | Deferred | Deferred |
+| Bulk DMI | Shared semantics | Deferred | Deferred |
+| LLG (Heun) | Public executable | In progress | N/A |
+| LLG (adaptive RK) | Shared semantics | Deferred | Deferred |
+| Relaxation (overdamped / BB / NCG) | Public executable | Deferred | Deferred |
+| Eigenmodes | Not applicable | Not applicable | Public executable |
+
+<Note>
+  The public API intentionally includes `Demag`, `InterfacialDMI`, `Zeeman`, `FEM`, and `Hybrid`
+  at the shared-semantics tier even before all backends are executable. This keeps the IR complete
+  and lets the planner give honest capability responses rather than hiding unimplemented paths.
+</Note>
+
+## Three-layer model
+
+Fullmag enforces an explicit separation between:
+
+1. **Shared semantics layer** — the Python DSL, `ProblemIR`, and planner. This layer is always
+   legal to author, serialize, validate, and plan. It must never expose grid indices, GPU array
+   layouts, or FEM-specific mesh objects.
+2. **Internal reference layer** — numerical implementations in Rust crates used as baselines for
+   validation and future backend parity work.
+3. **Public executable layer** — features that are fully wired end-to-end and covered by CI.
+
+<Warning>
+  A feature appearing in the Python API does not guarantee it is currently executable. Always check
+  the capability matrix or the planner output to confirm what will actually run for a given backend
+  and mode combination.
+</Warning>
+
+## Physics sub-pages
+
+<CardGroup cols={2}>
+  <Card title="Exchange interaction" icon="atom" href="/physics/exchange">
+    Exchange energy density, the FDM Laplacian approximation, boundary conditions, exchange length,
+    and the `fm.Exchange()` API.
+  </Card>
+  <Card title="Demagnetization field" icon="magnet" href="/physics/demag">
+    Magnetostatic self-interaction, FFT tensor-convolution in FDM, FEM scalar-potential solve, and
+    the `fm.Demag()` API.
+  </Card>
+  <Card title="Zeeman field and DMI" icon="compass" href="/physics/zeeman-and-dmi">
+    External field coupling, interfacial and bulk DMI energy densities, boundary conditions, and
+    `fm.Zeeman` / `fm.InterfacialDMI` / `fm.BulkDMI` APIs.
+  </Card>
+  <Card title="LLG dynamics" icon="wave" href="/physics/llg-dynamics">
+    The Gilbert-form LLG equation, Heun integrator, higher-order and adaptive-step integrators, and
+    relaxation algorithms.
+  </Card>
+  <Card title="FEM eigenmodes" icon="chart-bar" href="/physics/fem-eigenmodes">
+    Linearized LLG spin-wave eigenvalue problem, resonance frequencies, mode profiles, and the
+    `fm.Eigenmodes()` study type.
+  </Card>
+</CardGroup>

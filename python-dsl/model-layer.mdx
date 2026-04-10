@@ -1,0 +1,307 @@
+---
+title: "Model layer: defining your magnetic problem"
+description: "Geometry primitives, Material parameters, Ferromagnet objects, energy terms, and DiscretizationHints that compose into a complete Problem object."
+---
+
+The Model layer is a set of immutable, frozen dataclasses that describe the physics of a micromagnetic problem without any reference to solver internals. Every object validates its own parameters on construction and exposes a `.to_ir()` method that serializes the object to a `ProblemIR`-compatible dictionary. The top-level `Problem` dataclass composes all these objects and produces the canonical IR document that the Rust validation layer consumes.
+
+## Geometry
+
+Geometry objects describe the shape of a ferromagnetic body in SI metres. All primitives are centred at the origin; use `Translate` or the `.translate()` method to reposition them. CSG boolean operators let you compose complex shapes from primitives.
+
+<Tabs>
+  <Tab title="Primitives">
+    | Class | Key parameters | Notes |
+    |-------|---------------|-------|
+    | `Box` | `size: (dx, dy, dz)` or `Box(dx, dy, dz)` | Axis-aligned box |
+    | `Cylinder` | `radius`, `height` | Circular cylinder, axis along z |
+    | `Sphere` | `radius` | Convenience constructor — returns `Ellipsoid(r, r, r)` |
+    | `Ellipsoid` | `rx`, `ry`, `rz` | Three independent semi-axes |
+    | `Ellipse` | `rx`, `ry`, `height` | Elliptical disk, axis along z |
+    | `ImportedGeometry` | `source` (path), `scale`, `units`, `volume` | STL, STEP, or NPZ mask |
+
+    ```python
+    import fullmag as fm
+
+    box    = fm.Box(size=(200e-9, 20e-9, 5e-9), name="strip")
+    disk   = fm.Cylinder(radius=50e-9, height=10e-9)
+    sphere = fm.Sphere(radius=30e-9)
+    ellip  = fm.Ellipsoid(rx=60e-9, ry=40e-9, rz=10e-9)
+    film   = fm.Ellipse(rx=80e-9, ry=40e-9, height=5e-9)
+    stl    = fm.ImportedGeometry(source="nanoflower.stl", units="nm")
+    ```
+  </Tab>
+  <Tab title="CSG operations">
+    `_GeometryOps` mixin adds Python operator overloads so you can compose shapes with natural syntax.
+
+    | Operator / method | Result type | Semantics |
+    |-------------------|-------------|-----------|
+    | `a - b` | `Difference` | `a` minus `b` |
+    | `a + b` | `Union` | Combined volume |
+    | `a & b` | `Intersection` | Overlapping region only |
+    | `.translate(offset)` | `Translate` | Shift by `(dx, dy, dz)` |
+
+    ```python
+    # Box with a cylindrical hole
+    body = fm.Box(size=(1e-6, 1e-6, 10e-9)) - fm.Cylinder(radius=50e-9, height=10e-9)
+
+    # Off-centre cylinder using translate
+    hole = fm.Cylinder(radius=30e-9, height=10e-9).translate((100e-9, 0.0, 0.0))
+    patterned = fm.Box(size=(400e-9, 100e-9, 10e-9)) - hole
+
+    # Explicit CSG constructors
+    body2 = fm.Union(a=fm.Box(100e-9, 100e-9, 10e-9), b=fm.Cylinder(60e-9, 10e-9))
+    ```
+  </Tab>
+  <Tab title="ImportedGeometry">
+    Import external geometry files (STL, STEP, NPZ voxel masks). The `units` parameter handles unit conversion automatically.
+
+    <ParamField path="source" type="str" required>
+      File path to the geometry file. Relative paths are resolved from the script's directory.
+    </ParamField>
+    <ParamField path="scale" type="float | tuple[float, float, float]" default="1.0">
+      Uniform or per-axis scale factor applied after unit conversion.
+    </ParamField>
+    <ParamField path="units" type="str">
+      Source file unit: `"m"`, `"cm"`, `"mm"`, `"um"` / `"µm"`, `"nm"`, `"pm"`. Converts to SI metres automatically.
+    </ParamField>
+    <ParamField path="volume" type='"full" | "surface"' default='"full"'>
+      `"surface"` is preview-only. FEM execution requires `"full"` (tetrahedral volume mesh).
+    </ParamField>
+    <ParamField path="name" type="str">
+      Optional explicit name override. Defaults to the filename stem.
+    </ParamField>
+
+    ```python
+    flower = fm.ImportedGeometry(
+        source="nanoflower.stl",
+        units="nm",
+        name="flower",
+    )
+    ```
+  </Tab>
+</Tabs>
+
+## Material
+
+`Material` holds the bulk magnetic parameters for a ferromagnet. All field names match conventional micromagnetics notation.
+
+<ParamField path="name" type="str" required>
+  Unique identifier referenced by `Ferromagnet.material`.
+</ParamField>
+<ParamField path="Ms" type="float" required>
+  Saturation magnetisation in A/m. Must be positive.
+</ParamField>
+<ParamField path="A" type="float" required>
+  Exchange stiffness constant in J/m. Must be positive.
+</ParamField>
+<ParamField path="alpha" type="float" required>
+  Gilbert damping constant (dimensionless, ≥ 0).
+</ParamField>
+<ParamField path="Ku1" type="float">
+  First-order uniaxial anisotropy constant in J/m³.
+</ParamField>
+<ParamField path="Ku2" type="float">
+  Second-order uniaxial anisotropy constant in J/m³.
+</ParamField>
+<ParamField path="anisU" type="tuple[float, float, float]">
+  Easy-axis unit vector for uniaxial anisotropy.
+</ParamField>
+
+```python
+mat = fm.Material(
+    name="Py",
+    Ms=800e3,       # A/m   — permalloy saturation magnetisation
+    A=13e-12,       # J/m   — exchange stiffness
+    alpha=0.5,      # dimensionless — damping (large → fast relaxation)
+)
+
+# With uniaxial anisotropy
+mat_cob = fm.Material(
+    name="CoPt",
+    Ms=1.4e6,
+    A=16e-12,
+    alpha=0.01,
+    Ku1=0.5e6,
+    anisU=(0.0, 0.0, 1.0),   # easy axis along z
+)
+```
+
+## Ferromagnet
+
+`Ferromagnet` binds a geometry, material, and initial magnetisation state into a single magnetic body.
+
+<ParamField path="name" type="str" required>
+  Unique name within the `Problem`. Used to reference this body in outputs and planning logs.
+</ParamField>
+<ParamField path="geometry" type="Geometry" required>
+  One of the geometry primitives or CSG composites described above.
+</ParamField>
+<ParamField path="material" type="Material" required>
+  Material parameters for this body.
+</ParamField>
+<ParamField path="m0" type="InitialMagnetization">
+  Initial magnetisation state. Defaults to `uniform((1, 0, 0))` if omitted. Use `fm.init.random()`, `fm.init.uniform()`, or `fm.init.texture()` to specify.
+</ParamField>
+<ParamField path="mesh" type="PerObjectMeshRecipe">
+  Optional per-object FEM mesh recipe that overrides the study-level `FEM` defaults.
+</ParamField>
+
+```python
+magnet = fm.Ferromagnet(
+    name="film",
+    geometry=fm.Box(size=(128e-9, 64e-9, 4e-9), name="film"),
+    material=fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5),
+    m0=fm.init.random(seed=7),
+)
+```
+
+## Energy terms
+
+Energy terms are added as a list to `Problem.energy`. Fullmag validates that the requested combination is supported by the chosen backend and execution mode.
+
+<Tabs>
+  <Tab title="Core terms">
+    | Class | Parameters | Description |
+    |-------|-----------|-------------|
+    | `Exchange()` | — | Heisenberg exchange interaction |
+    | `Demag(realization=None)` | `realization`: `"auto"`, `"transfer_grid"`, `"poisson_dirichlet"`, `"poisson_robin"` | Dipolar demagnetisation field |
+    | `Zeeman(B=(Bx, By, Bz))` | `B`: applied field in Tesla | Uniform external field |
+
+    ```python
+    energy = [
+        fm.Exchange(),
+        fm.Demag(),
+        fm.Zeeman(B=(0.0, 0.0, 0.05)),   # 50 mT along z
+    ]
+    ```
+  </Tab>
+  <Tab title="DMI and anisotropy">
+    | Class | Key parameters | Description |
+    |-------|---------------|-------------|
+    | `InterfacialDMI` | `D` (J/m²), `interface_normal` | Interfacial Dzyaloshinskii-Moriya interaction |
+    | `BulkDMI` | `D` (J/m²) | Bulk (chiral) DMI |
+    | `UniaxialAnisotropy` | `ku1`, `ku2`, `axis` | Uniaxial magnetocrystalline anisotropy |
+    | `CubicAnisotropy` | `kc1`, `kc2`, `kc3`, `axis1`, `axis2` | Cubic magnetocrystalline anisotropy |
+    | `ThermalNoise` | `temperature` (K), `seed` | Brown stochastic noise (fluctuation-dissipation) |
+
+    ```python
+    energy = [
+        fm.Exchange(),
+        fm.Demag(),
+        fm.InterfacialDMI(D=3e-3),
+        fm.UniaxialAnisotropy(ku1=5e5, axis=(0.0, 0.0, 1.0)),
+        fm.ThermalNoise(temperature=300.0, seed=42),
+    ]
+    ```
+  </Tab>
+</Tabs>
+
+## DiscretizationHints
+
+`DiscretizationHints` is the container for numerical discretization policy. You can specify FDM, FEM, or both so the same script is portable across backends.
+
+<ParamField path="fdm" type="FDM">
+  FDM cell size policy. `FDM(cell=(dx, dy, dz))` sets a uniform default cell. Per-magnet grids and multilayer demag policies can be set via `default_cell`, `per_magnet`, and `demag`.
+</ParamField>
+<ParamField path="fem" type="FEM">
+  FEM mesh policy. `FEM(order=1, hmax=5e-9)` sets polynomial order and maximum element size. Optionally point to a pre-built mesh file with `mesh=path`.
+</ParamField>
+<ParamField path="hybrid" type="Hybrid">
+  Hybrid FDM/FEM demag policy (reserved for future use).
+</ParamField>
+
+```python
+# FDM only
+hints = fm.DiscretizationHints(
+    fdm=fm.FDM(cell=(4e-9, 4e-9, 4e-9)),
+)
+
+# FEM only — point to a pre-built mesh
+hints = fm.DiscretizationHints(
+    fem=fm.FEM(order=1, hmax=5e-9, mesh="assets/box.mesh.json"),
+)
+
+# Both — same script runs on fdm or fem backend
+hints = fm.DiscretizationHints(
+    fdm=fm.FDM(cell=(2e-9, 2e-9, 1e-9)),
+    fem=fm.FEM(order=1, hmax=2e-9),
+)
+```
+
+<Note>
+  When `backend="fem"` is requested but only `fdm=` is provided, Fullmag automatically derives a first FEM mesh size from the smallest FDM cell dimension. This bootstrapping policy keeps simple scripts portable without extra configuration.
+</Note>
+
+## Problem — the top-level container
+
+`Problem` is the root object that combines all of the above. It validates naming uniqueness, geometry consistency, and material consistency on construction, then serializes everything to `ProblemIR` via `.to_ir()`.
+
+<ParamField path="name" type="str" required>
+  Human-readable simulation name embedded in the IR and artifacts.
+</ParamField>
+<ParamField path="magnets" type="list[Ferromagnet]" required>
+  At least one ferromagnet. Names must be unique.
+</ParamField>
+<ParamField path="energy" type="list[EnergyTerm]" required>
+  At least one energy term.
+</ParamField>
+<ParamField path="study" type="TimeEvolution | Relaxation | Eigenmodes" required>
+  The computation type. See the [Study layer](/python-dsl/study-layer) reference.
+</ParamField>
+<ParamField path="discretization" type="DiscretizationHints">
+  Numerical discretization policy. Required for execution; optional for IR-only validation.
+</ParamField>
+<ParamField path="runtime" type="RuntimeSelection">
+  Default execution policy (backend, device, precision, mode). Can be overridden at `Simulation` construction time.
+</ParamField>
+<ParamField path="description" type="str">
+  Optional human-readable description embedded in the IR.
+</ParamField>
+
+## Complete example
+
+The following script is the canonical executable exchange-plus-demag example from the Fullmag repository.
+
+```python
+import fullmag as fm
+
+def build() -> fm.Problem:
+    film = fm.Box(size=(128e-9, 64e-9, 4e-9), name="film")
+    mat  = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5)
+    magnet = fm.Ferromagnet(
+        name="film",
+        geometry=film,
+        material=mat,
+        m0=fm.init.random(seed=7),
+    )
+
+    return fm.Problem(
+        name="exchange_demag_zeeman",
+        magnets=[magnet],
+        energy=[
+            fm.Exchange(),
+            fm.Demag(),
+            fm.Zeeman(B=(0.0, 0.0, 0.05)),
+        ],
+        study=fm.TimeEvolution(
+            dynamics=fm.LLG(fixed_timestep=1e-13),
+            outputs=[
+                fm.SaveField("m",       every=50e-12),
+                fm.SaveField("H_demag", every=50e-12),
+                fm.SaveField("H_eff",   every=50e-12),
+                fm.SaveScalar("E_ex",   every=10e-12),
+                fm.SaveScalar("E_total",every=10e-12),
+            ],
+        ),
+        discretization=fm.DiscretizationHints(
+            fdm=fm.FDM(cell=(4e-9, 4e-9, 4e-9)),
+        ),
+    )
+
+problem = build()
+```
+
+<Tip>
+  Define your problem in a `build()` function rather than at module scope. The CLI loader, test suite, and browser control room all call `build()` to obtain a fresh `Problem` instance.
+</Tip>

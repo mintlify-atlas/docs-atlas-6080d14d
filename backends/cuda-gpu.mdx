@@ -1,0 +1,136 @@
+---
+title: 'CUDA GPU acceleration in Fullmag'
+description: 'CUDA FDM and FEM GPU paths, double and single precision status, cargo feature flags, device selection, and how to build GPU-enabled binaries.'
+---
+
+Fullmag supports CUDA GPU acceleration for both the FDM and FEM backends. The FDM CUDA path is the current strategic priority and the most mature GPU execution surface. The FEM GPU path is functional but carries the transitional limitations described in the [FEM backend page](/backends/fem).
+
+## CUDA FDM
+
+The native CUDA FDM backend lives in `native/backends/fdm/` and provides GPU-accelerated equivalents of every core FDM operator.
+
+### Precision status
+
+| Precision | Status | Notes |
+|-----------|--------|-------|
+| `double` | Qualified | Stable, production-ready. GPU `double` parity with the CPU reference is required before any path is considered public-executable. |
+| `single` | Not yet public-qualified | Implementation exists. Public CUDA FDM supports calibrated `single` precision for native single-body runs and multilayer CUDA paths, but GPU `double` parity must be confirmed before `single` becomes the default recommendation. |
+
+<Warning>
+CUDA `single` precision is available and wired to `Simulation.run()`, but it has not yet passed the same qualification bar as `double`. Use `--precision double` unless you have explicitly verified parity for your problem configuration.
+</Warning>
+
+### Available CUDA kernels
+
+The `native/backends/fdm/src/` directory contains CUDA `.cu` files for all core operators in both precisions:
+
+- `exchange_fp64.cu`, `exchange_fp32.cu` — exchange field
+- `demag_fp64.cu`, `demag_fp32.cu`, `demag_boundary_fp64.cu` — demagnetization field
+- `llg_fp64.cu`, `llg_fp32.cu` — LLG Heun integrator
+- `llg_rk4_fp64.cu`, `llg_rk4_fp32.cu` — RK4 integrator
+- `llg_rk23_fp64.cu`, `llg_rk23_fp32.cu` — RK23 integrator
+- `llg_dp45_fp64.cu`, `llg_dp45_fp32.cu` — Dormand–Prince 4(5) integrator
+- `llg_abm3_fp64.cu`, `llg_abm3_fp32.cu` — Adams–Bashforth–Moulton 3 integrator
+- `newell_gpu_fp64.cu`, `newell_gpu_fp32.cu` — GPU-side Newell tensor computation
+- `reductions_fp64.cu` — reduction kernels (torque, energy norms)
+
+## CUDA FEM
+
+The native CUDA FEM backend lives in `native/backends/fem/src/` and wraps MFEM GPU operators through `mfem_bridge.cpp` and `kernels.cu`.
+
+Current FEM GPU constraints:
+
+- Double precision only (`float` kernels not yet available)
+- Eigensolver limited to ≲ 3 000 DOF (dense path via cuSolverDN `Dsygvd`)
+- `transfer_grid` demag only (direct Poisson and BEM deferred)
+
+## Building with CUDA features
+
+<Steps>
+  <Step title="Prerequisites">
+    Ensure `nvcc` and `cmake ≥ 3.20` are available on your PATH or at the standard CUDA path `/usr/local/cuda/bin/nvcc`.
+  </Step>
+  <Step title="Build the CUDA FDM launcher">
+    ```bash
+    FULLMAG_CMAKE=$(which cmake) CUDACXX=$(which nvcc) \
+      cargo +nightly build -p fullmag-cli --release --features cuda
+    ```
+
+    The canonical shortcut builds and installs to `.fullmag/local/bin/`:
+
+    ```bash
+    make install-cli
+    # or:
+    just build fullmag
+    ```
+
+    The `install-cli` target auto-detects `nvcc` and `cmake` and enables the `cuda` feature automatically when both are found.
+  </Step>
+  <Step title="Build the CUDA + FEM GPU launcher">
+    ```bash
+    FULLMAG_USE_MFEM_STACK=ON FULLMAG_CMAKE=$(which cmake) CUDACXX=$(which nvcc) \
+      cargo +nightly build -p fullmag-cli --release --features "cuda fem-gpu"
+    ```
+
+    The MFEM stack must be present on the host. If it is not, use the managed container path instead.
+  </Step>
+  <Step title="Build the managed FEM GPU runtime (container)">
+    ```bash
+    make fem-gpu-build       # build the container
+    just build fem-gpu-runtime-host   # export to .fullmag/runtimes/
+    ```
+
+    This is the recommended path on machines where MFEM is not installed natively. The container bundles CUDA, MFEM, libCEED, and hypre.
+  </Step>
+</Steps>
+
+## GPU device selection
+
+<Tabs>
+  <Tab title="FEM GPU">
+    Set the device index through the environment or through `FemPlanIR.gpu_device_index`:
+
+    ```bash
+    FULLMAG_FEM_GPU_INDEX=1 fullmag task.py --backend fem
+    # or equivalently:
+    FULLMAG_CUDA_DEVICE_INDEX=1 fullmag task.py --backend fem
+    ```
+
+    The MFEM device string is a process-global singleton:
+
+    ```bash
+    FULLMAG_FEM_MFEM_DEVICE=cuda fullmag task.py --backend fem
+    ```
+  </Tab>
+  <Tab title="FDM CUDA">
+    FDM device selection is handled through `RuntimeSelection.device(index)` in Python or through the `--precision` flag at the CLI:
+
+    ```python
+    import fullmag as fm
+
+    result = fm.Simulation(
+        problem,
+        backend=fm.backend.engine("fdm").cuda(gpu_count=1).device(0).precision("double"),
+    ).run(until=5e-10)
+    ```
+
+    ```bash
+    fullmag task.py --backend fdm --precision double
+    ```
+  </Tab>
+</Tabs>
+
+## Smoke test
+
+To verify that the CUDA path is available and functional after a build:
+
+```bash
+/usr/local/cargo/bin/cargo run -p fullmag-cli --bin fullmag --features cuda \
+  -- examples/exchange_demag_zeeman.py --json
+```
+
+The `--json` flag emits a machine-readable planning and execution summary to stdout, which includes the resolved backend identifier (`fdm_cpu_hpc` or the CUDA path) and any capability warnings.
+
+<Note>
+The launcher's build mode is recorded in `.fullmag/local/launcher-build-mode`. Inspect this file to confirm whether the installed binary supports CUDA, CUDA + FEM GPU, or CPU-only execution.
+</Note>

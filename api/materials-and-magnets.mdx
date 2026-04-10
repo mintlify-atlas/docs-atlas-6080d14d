@@ -1,0 +1,258 @@
+---
+title: "Material and Ferromagnet configuration"
+description: "Configure magnetic materials (Ms, A, alpha) and ferromagnetic bodies with geometry, initial magnetization, and optional per-object mesh settings."
+---
+
+A Fullmag simulation has three layered material concepts: a `Material` that carries physical
+constants, a `Region` that binds a geometry name to a spatial domain, and a `Ferromagnet` that
+combines them with an initial magnetization state. The Python API validates all parameters at
+construction time and enforces referential consistency before serialization.
+
+## `Material`
+
+Holds the micromagnetic material parameters for a named magnetic species. The same `Material` can
+be assigned to multiple `Ferromagnet` instances, but all instances that share a name must carry
+identical parameter values.
+
+```python
+import fullmag as fm
+
+permalloy = fm.Material(
+    name="Py",
+    Ms=800e3,     # A/m
+    A=13e-12,     # J/m
+    alpha=0.01,   # dimensionless
+)
+```
+
+<ParamField path="name" type="str" required>
+  Unique material identifier. Referenced by `Ferromagnet.material.name`.
+</ParamField>
+
+<ParamField path="Ms" type="float" required>
+  Saturation magnetisation in A/m. Must be positive.
+</ParamField>
+
+<ParamField path="A" type="float" required>
+  Exchange stiffness constant in J/m. Must be positive.
+</ParamField>
+
+<ParamField path="alpha" type="float" required>
+  Gilbert damping constant (dimensionless). Must be non-negative. Typical values: 0.01–0.5.
+</ParamField>
+
+<ParamField path="Ku1" type="float | None" default="None">
+  First-order uniaxial anisotropy constant in J/m³. Positive = easy axis, negative = easy plane.
+  Requires `anisU` to define the easy-axis direction.
+</ParamField>
+
+<ParamField path="Ku2" type="float | None" default="None">
+  Second-order uniaxial anisotropy constant in J/m³.
+</ParamField>
+
+<ParamField path="anisU" type="tuple[float, float, float] | None" default="None">
+  Easy-axis direction for uniaxial anisotropy (unit vector, e.g. `(0, 0, 1)` for out-of-plane).
+</ParamField>
+
+<ParamField path="Kc1" type="float | None" default="None">
+  First cubic anisotropy constant in J/m³.
+</ParamField>
+
+<ParamField path="Kc2" type="float | None" default="None">
+  Second cubic anisotropy constant in J/m³.
+</ParamField>
+
+<ParamField path="Kc3" type="float | None" default="None">
+  Third cubic anisotropy constant in J/m³.
+</ParamField>
+
+<ParamField path="anisC1" type="tuple[float, float, float] | None" default="None">
+  First crystal axis for cubic anisotropy (unit vector, default `(1, 0, 0)`).
+</ParamField>
+
+<ParamField path="anisC2" type="tuple[float, float, float] | None" default="None">
+  Second crystal axis for cubic anisotropy (unit vector, perpendicular to `anisC1`,
+  default `(0, 1, 0)`).
+</ParamField>
+
+<ParamField path="Ms_field" type="list[float] | None" default="None">
+  Per-node spatially varying Ms values (A/m). When provided, overrides the scalar `Ms` for
+  each grid cell or FEM node.
+</ParamField>
+
+<ParamField path="A_field" type="list[float] | None" default="None">
+  Per-node spatially varying exchange stiffness values (J/m).
+</ParamField>
+
+<ParamField path="alpha_field" type="list[float] | None" default="None">
+  Per-node spatially varying Gilbert damping values.
+</ParamField>
+
+### Serialized IR
+
+`Material.to_ir()` maps field names to their canonical IR keys:
+
+| Python attribute | IR key                    | Unit  |
+|------------------|---------------------------|-------|
+| `Ms`             | `saturation_magnetisation`| A/m   |
+| `A`              | `exchange_stiffness`      | J/m   |
+| `alpha`          | `damping`                 | —     |
+| `Ku1`            | `uniaxial_anisotropy`     | J/m³  |
+| `anisU`          | `anisotropy_axis`         | —     |
+| `Kc1`            | `cubic_anisotropy_kc1`    | J/m³  |
+
+---
+
+## `Region`
+
+Binds a named spatial domain to a geometry. Regions are normally created implicitly by
+`Ferromagnet` (where `region_name` defaults to the magnet name), but you can define them
+explicitly when you need a named sub-region that differs from the magnet name.
+
+```python
+region = fm.Region(name="free_layer", geometry=fm.Box(size=(200e-9, 20e-9, 5e-9)))
+```
+
+<ParamField path="name" type="str" required>
+  Region name. Must be non-empty.
+</ParamField>
+
+<ParamField path="geometry" type="Geometry" required>
+  Any geometry object from the [Geometry primitives](/api/geometry) reference.
+</ParamField>
+
+---
+
+## `Ferromagnet`
+
+Combines a geometry, material, and initial magnetization into a magnetic body for the solver.
+
+```python
+magnet = fm.Ferromagnet(
+    name="strip",
+    geometry=fm.Box(size=(200e-9, 20e-9, 5e-9), name="strip"),
+    material=permalloy,
+    m0=fm.init.random(seed=42),
+)
+```
+
+<ParamField path="name" type="str" required>
+  Magnet name. Must be unique across all magnets in a `Problem`.
+</ParamField>
+
+<ParamField path="geometry" type="Geometry" required>
+  Shape of the magnetic body. All geometry types from `fullmag.model.geometry` are accepted.
+</ParamField>
+
+<ParamField path="material" type="Material" required>
+  Material providing Ms, A, alpha, and optional anisotropy constants.
+</ParamField>
+
+<ParamField path="region" type="Region | None" default="None">
+  Explicit region binding. When `None`, a region is created implicitly using the magnet name
+  and the magnet's own geometry. If provided, the region's geometry must match the magnet's
+  geometry.
+</ParamField>
+
+<ParamField path="m0" type="InitialMagnetization | None" default="None">
+  Initial magnetization state. Defaults to `fm.init.uniform((1.0, 0.0, 0.0))` when `None`.
+</ParamField>
+
+<ParamField path="mesh" type="PerObjectMeshRecipe | None" default="None">
+  Per-object FEM mesh configuration override. When `None`, the global `FEM` hints from
+  `DiscretizationHints` apply.
+</ParamField>
+
+---
+
+## Magnetization initializers (`fm.init`)
+
+All initializers live in the `fullmag.init` module and are re-exported at the top-level `fm`
+namespace.
+
+### `fm.init.uniform(direction)`
+
+Set every cell to the same unit vector.
+
+```python
+m0 = fm.init.uniform((1.0, 0.0, 0.0))   # +x direction
+m0 = fm.init.uniform((0.0, 0.0, 1.0))   # +z direction
+```
+
+<ParamField path="direction" type="tuple[float, float, float]" required>
+  Magnetization direction. Does not need to be pre-normalized; the runner normalizes it.
+</ParamField>
+
+IR: `{ "kind": "uniform", "value": [1.0, 0.0, 0.0] }`
+
+### `fm.init.random(seed=None)`
+
+Random per-cell magnetization, optionally seeded for reproducibility.
+
+```python
+m0 = fm.init.random(seed=42)    # reproducible
+m0 = fm.init.random()           # time-dependent seed
+```
+
+<ParamField path="seed" type="int | None" default="None">
+  RNG seed. When `None`, a non-reproducible time-based seed is used. Must be a positive integer
+  when provided.
+</ParamField>
+
+IR: `{ "kind": "random_seeded", "seed": 42 }`
+
+### `fm.init.texture(preset_kind, ...)`
+
+Analytical magnetization texture evaluated at planning time over the geometry's sample points.
+Texture initializers encode vortex states, domain walls, and other spatially structured patterns.
+
+```python
+m0 = fm.init.texture("vortex")
+```
+
+IR: `{ "kind": "preset_texture", "preset_kind": "vortex", "params": {}, ... }`
+
+<Note>
+  When a `preset_texture` initial condition is used, `Problem.to_ir()` samples the texture over
+  the actual grid cell centers or FEM nodes at serialization time, producing a `sampled_field`
+  in the final IR. The texture object itself is not preserved in the output IR.
+</Note>
+
+---
+
+## Complete example
+
+```python
+import fullmag as fm
+
+# Material with perpendicular anisotropy
+mat = fm.Material(
+    name="CoPt",
+    Ms=900e3,      # A/m
+    A=10e-12,      # J/m
+    alpha=0.02,
+    Ku1=0.5e6,     # J/m³ — easy axis
+    anisU=(0.0, 0.0, 1.0),  # out-of-plane
+)
+
+film = fm.Box(size=(256e-9, 256e-9, 3e-9), name="film")
+
+magnet = fm.Ferromagnet(
+    name="film",
+    geometry=film,
+    material=mat,
+    m0=fm.init.uniform((0.0, 0.0, 1.0)),  # start aligned with easy axis
+)
+
+problem = fm.Problem(
+    name="pma_film",
+    magnets=[magnet],
+    energy=[fm.Exchange(), fm.Demag(), fm.UniaxialAnisotropy(ku1=0.5e6, axis=(0, 0, 1))],
+    study=fm.Relaxation(
+        outputs=[fm.SaveScalar("E_total", every=10e-12)],
+    ),
+    discretization=fm.DiscretizationHints(
+        fdm=fm.FDM(cell=(4e-9, 4e-9, 3e-9)),
+    ),
+)
+```

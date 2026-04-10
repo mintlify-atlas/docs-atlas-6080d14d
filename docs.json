@@ -1,122 +1,100 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mint Starter Kit",
+  "name": "Fullmag",
+  "theme": "aspen",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#3B6FD4",
+    "light": "#E8EFFE",
+    "dark": "#1A2F5A"
   },
-  "favicon": "/favicon.svg",
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/MateuszZelent/fullmag"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/MateuszZelent/fullmag"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting started",
+            "group": "Get Started",
             "pages": [
-              "index",
+              "introduction",
               "quickstart",
-              "development"
+              "installation"
             ]
           },
           {
-            "group": "Customization",
+            "group": "Python DSL",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
+              "python-dsl/overview",
+              "python-dsl/model-layer",
+              "python-dsl/study-layer",
+              "python-dsl/runtime-layer"
             ]
           },
           {
-            "group": "Writing content",
+            "group": "Backends & Execution",
             "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/reusable-snippets"
+              "backends/overview",
+              "backends/fdm",
+              "backends/fem",
+              "backends/cuda-gpu",
+              "backends/hpc-cluster"
             ]
           },
           {
-            "group": "AI tools",
+            "group": "Control Room",
             "pages": [
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "control-room/overview",
+              "control-room/sessions-and-runs",
+              "control-room/live-observability"
+            ]
+          },
+          {
+            "group": "Physics Reference",
+            "pages": [
+              "physics/overview",
+              "physics/exchange",
+              "physics/demag",
+              "physics/zeeman-and-dmi",
+              "physics/llg-dynamics",
+              "physics/fem-eigenmodes"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "API Reference",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "Python API",
             "pages": [
-              "api-reference/introduction"
+              "api/problem-ir",
+              "api/geometry",
+              "api/materials-and-magnets",
+              "api/energy-terms",
+              "api/study-types",
+              "api/simulation-and-result"
             ]
           },
           {
-            "group": "Endpoint examples",
+            "group": "HTTP Control Plane",
             "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "api/http-overview",
+              "api/sessions",
+              "api/artifacts"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

@@ -1,0 +1,302 @@
+---
+title: "Sessions API: create and query simulations"
+description: "HTTP endpoints for the current live session: state snapshot, run manifest, scalar traces, SSE events, and the WebSocket stream for real-time updates."
+---
+
+A **session** is the top-level runtime context created when `fullmag script.py` launches. In v1,
+one `fullmag` invocation maps to exactly one session and one run. The HTTP API exposes the session
+state as a single snapshot document (`SessionStateResponse`) that the browser control room
+consumes. All session endpoints live under `/v1/live/current/` because the local control plane
+always manages exactly one live workspace.
+
+---
+
+## Endpoints
+
+### `GET /v1/live/current/state`
+
+Fetch the complete session state snapshot for the active workspace. This is the primary polling
+endpoint for clients that do not maintain a WebSocket connection.
+
+```bash
+curl http://localhost:8080/v1/live/current/state
+```
+
+**Response:** [`SessionStateResponse`](#sessionstateresponse)
+
+---
+
+### `GET /v1/live/current/bootstrap`
+
+Lightweight bootstrap response for initial page load. Contains the same schema as
+`/state` but may omit some optional heavy fields.
+
+```bash
+curl http://localhost:8080/v1/live/current/bootstrap
+```
+
+**Response:** [`SessionStateResponse`](#sessionstateresponse)
+
+---
+
+### `GET /v1/live/current/events`
+
+Server-Sent Events stream. Each event delivers the full session state as a JSON string. Suitable
+for browser `EventSource` connections.
+
+```bash
+curl -N http://localhost:8080/v1/live/current/events
+```
+
+Each SSE event has:
+
+```
+data: {"kind":"session_state","state":{...}}
+```
+
+---
+
+### `WebSocket /ws/live/current`
+
+Binary and text WebSocket stream.
+
+- **Text frames**: JSON-encoded `session_state` envelope, same schema as the SSE event payload.
+- **Binary frames**: Packed `float32` or `float64` vector preview payloads. The immediately
+  preceding text frame's `preview.vector_payload_id` identifies which preview buffer each binary
+  frame belongs to.
+
+```javascript
+const ws = new WebSocket("ws://localhost:8080/ws/live/current");
+ws.onmessage = (event) => {
+  if (typeof event.data === "string") {
+    const msg = JSON.parse(event.data);
+    // msg.state is SessionStateResponse
+  }
+};
+```
+
+---
+
+### `POST /v1/live/current/commands`
+
+Enqueue a control command to the live runner.
+
+```bash
+curl -X POST http://localhost:8080/v1/live/current/commands \
+  -H "Content-Type: application/json" \
+  -d '{"kind":"run","until_seconds":1e-9}'
+```
+
+**Request body:**
+
+<ParamField body="kind" type="str" required>
+  Command type. Values: `"run"`, `"relax"`, `"stop"`, `"reset_state"`, `"load_state"`.
+</ParamField>
+
+<ParamField body="until_seconds" type="float | null">
+  Stop time in seconds. Required for `"run"` commands.
+</ParamField>
+
+<ParamField body="max_steps" type="int | null">
+  Maximum steps. Used for `"relax"` commands.
+</ParamField>
+
+<ParamField body="torque_tolerance" type="float | null">
+  Convergence threshold for `"relax"` commands.
+</ParamField>
+
+<ParamField body="integrator" type="str | null">
+  Integrator override for this command.
+</ParamField>
+
+<ParamField body="fixed_timestep" type="float | null">
+  Fixed timestep override in seconds.
+</ParamField>
+
+**Response:**
+
+```json
+{
+  "command_id": "0000018e3a2b4d5c00000001",
+  "session_id": "0000018e3a2b1234deadbeef",
+  "seq": 1,
+  "kind": "run",
+  "queued_path": "/v1/live/current/commands/next"
+}
+```
+
+---
+
+## `SessionStateResponse` schema
+
+The primary session document returned by `/state`, `/bootstrap`, SSE events, and the WebSocket
+stream.
+
+<ResponseField name="session_protocol_version" type="str">
+  Protocol version string (e.g. `"2026-04-04"`).
+</ResponseField>
+
+<ResponseField name="session" type="SessionManifest">
+  Core session identity and resolved execution parameters.
+
+  <Expandable title="SessionManifest fields">
+    <ResponseField name="session_id" type="str">
+      Unique session identifier (hex string).
+    </ResponseField>
+    <ResponseField name="run_id" type="str">
+      Unique run identifier within the session.
+    </ResponseField>
+    <ResponseField name="status" type="str">
+      Session lifecycle status. Values: `"bootstrapping"`, `"running"`, `"relaxing"`,
+      `"completed"`, `"failed"`, `"cancelled"`, `"idle"`.
+    </ResponseField>
+    <ResponseField name="problem_name" type="str">
+      Human-readable problem name from `ProblemMeta`.
+    </ResponseField>
+    <ResponseField name="script_path" type="str">
+      Absolute path to the Python script that launched this session.
+    </ResponseField>
+    <ResponseField name="requested_backend" type="str">
+      Backend requested by the user: `"auto"`, `"fdm"`, `"fem"`, `"hybrid"`.
+    </ResponseField>
+    <ResponseField name="requested_precision" type="str">
+      Precision requested by the user: `"double"` or `"single"`.
+    </ResponseField>
+    <ResponseField name="requested_mode" type="str">
+      Execution mode: `"strict"`, `"extended"`, or `"hybrid"`.
+    </ResponseField>
+    <ResponseField name="resolved_backend" type="str | null">
+      Actual backend selected by the planner. `null` until planning completes.
+    </ResponseField>
+    <ResponseField name="resolved_device" type="str | null">
+      Actual device selected: `"cpu"`, `"cuda"`, or `null`.
+    </ResponseField>
+    <ResponseField name="resolved_precision" type="str | null">
+      Actual precision selected by the runner.
+    </ResponseField>
+    <ResponseField name="artifact_dir" type="str">
+      Filesystem path where artifacts are written.
+    </ResponseField>
+    <ResponseField name="started_at_unix_ms" type="int">
+      Session creation timestamp in Unix milliseconds.
+    </ResponseField>
+    <ResponseField name="finished_at_unix_ms" type="int">
+      Completion timestamp. Updated when status becomes `"completed"`, `"failed"`,
+      or `"cancelled"`.
+    </ResponseField>
+    <ResponseField name="plan_summary" type="object">
+      Planner output summary (backend capabilities, resolved strategies).
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="run" type="RunManifest | null">
+  Run-level statistics. `null` until the runner starts the execution payload.
+
+  <Expandable title="RunManifest fields">
+    <ResponseField name="run_id" type="str">
+      Unique run identifier.
+    </ResponseField>
+    <ResponseField name="session_id" type="str">
+      Parent session identifier.
+    </ResponseField>
+    <ResponseField name="status" type="str">
+      Run status: `"running"`, `"completed"`, `"failed"`.
+    </ResponseField>
+    <ResponseField name="total_steps" type="int">
+      Number of integration steps completed.
+    </ResponseField>
+    <ResponseField name="final_time" type="float | null">
+      Simulation clock time at the last completed step (seconds).
+    </ResponseField>
+    <ResponseField name="final_e_total" type="float | null">
+      Total energy at the last completed step (Joules).
+    </ResponseField>
+    <ResponseField name="artifact_dir" type="str">
+      Directory where run artifacts are stored.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="live_state" type="LiveState | null">
+  Most recent in-flight step update from the runner. Refreshed on every runner callback.
+
+  <Expandable title="LiveState fields">
+    <ResponseField name="status" type="str">
+      Runner status string.
+    </ResponseField>
+    <ResponseField name="updated_at_unix_ms" type="int">
+      Timestamp of this update in Unix milliseconds.
+    </ResponseField>
+    <ResponseField name="latest_step" type="StepUpdateView">
+      Snapshot of the most recently completed step (step index, time, dt, energies, etc.).
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="runtime_status" type="RuntimeStatusView">
+  Derived runtime status for UI display.
+
+  <Expandable title="RuntimeStatusView fields">
+    <ResponseField name="kind" type="str">
+      Canonical status kind string.
+    </ResponseField>
+    <ResponseField name="code" type="str">
+      Raw status code from the runner.
+    </ResponseField>
+    <ResponseField name="is_busy" type="bool">
+      `true` when the runner is actively executing steps.
+    </ResponseField>
+    <ResponseField name="can_accept_commands" type="bool">
+      `true` when the runner can accept new control commands.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="scalar_rows" type="array[ScalarRow]">
+  Accumulated scalar trace rows. Each row carries `step`, `time`, `solver_dt`, `mx`, `my`,
+  `mz`, `e_ex`, `e_demag`, `e_ext`, `e_total`, `max_dm_dt`, `max_h_eff`, `max_h_demag`.
+</ResponseField>
+
+<ResponseField name="artifacts" type="array[ArtifactEntry]">
+  List of artifact files in the run's artifact directory. Each entry has `path` (relative) and
+  `kind` (`"json"`, `"csv"`, `"zarr"`, `"h5"`, `"ovf"`, `"file"`).
+</ResponseField>
+
+<ResponseField name="quantities" type="array[QuantityDescriptor]">
+  Available field quantities for preview. Each descriptor carries `id`, `label`, `kind`,
+  `unit`, `location` (`"cell"` or `"node"`), and `available` (bool).
+</ResponseField>
+
+<ResponseField name="engine_log" type="array[EngineLogEntry]">
+  Timestamped log messages from the runner. Each entry has `timestamp_unix_ms`, `level`,
+  `message`.
+</ResponseField>
+
+---
+
+## Example: polling the session state
+
+```bash
+# Get the current session status
+curl http://localhost:8080/v1/live/current/state | python3 -m json.tool
+
+# Watch for updates via SSE
+curl -N http://localhost:8080/v1/live/current/events
+
+# Enqueue a relaxation command
+curl -X POST http://localhost:8080/v1/live/current/commands \
+  -H "Content-Type: application/json" \
+  -d '{
+    "kind": "relax",
+    "max_steps": 10000,
+    "torque_tolerance": 1e-5,
+    "relax_algorithm": "llg_overdamped"
+  }'
+```
+
+<Note>
+  The `current` workspace is the singleton live session managed by the running `fullmag` process.
+  There is no multi-session list endpoint in v1; all routes operate on the single active
+  workspace.
+</Note>

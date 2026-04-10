@@ -1,0 +1,265 @@
+---
+title: "Install Fullmag"
+description: "Set up prerequisites, start the dev container, build the CLI, install the Python package, and configure the optional FEM GPU runtime for Fullmag."
+---
+
+Fullmag can be installed in two ways: through a managed dev container (recommended, no manual dependency resolution) or directly on the host (requires the full toolchain). Both paths produce the same `fullmag` launcher and Python package.
+
+## Prerequisites
+
+| Dependency | Minimum version | Required for |
+|---|---|---|
+| Rust toolchain | stable (see `rust-toolchain.toml`) | CLI and all crates |
+| Python | 3.10 | `fullmag-py` DSL package |
+| Docker or Podman | any recent version | Dev container workflow |
+| CMake | 3.20 | FEM native backend (`make fem-gpu-build`) |
+| CUDA toolkit + `nvcc` | 12.x | CUDA FDM and FEM GPU backends |
+| Node 22 + pnpm 10 | — | Building the Next.js control room |
+
+<Note>
+The `rust-toolchain.toml` in the repository pins the **stable** channel with `clippy` and `rustfmt` components. The nightly channel is used only for the production build (`cargo +nightly`) — `rustup` will download it automatically when needed.
+</Note>
+
+The `[meshing]` extras for the Python package (`gmsh ≥ 4.12`, `meshio ≥ 5.3`, `scipy ≥ 1.10`, `trimesh ≥ 4.2`) are optional. They are only needed for FEM mesh generation and the `py_layer_hole` examples.
+
+## Option 1: Dev container (recommended)
+
+The dev container bundles the Rust toolchain, Python 3, Node 22, pnpm, PostgreSQL client, and all build dependencies into a single Docker image. This is the canonical verification path.
+
+### 1. Configure the environment
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env` and set your passwords:
+
+```bash
+POSTGRES_PASSWORD=your-secure-password
+MINIO_ROOT_USER=fullmag
+MINIO_ROOT_PASSWORD=your-minio-password
+RUST_LOG=info
+```
+
+<Warning>
+Do not leave the default passwords from `.env.example` in place. PostgreSQL and MinIO will start with those values and the dev container will be insecure on any network-exposed host.
+</Warning>
+
+### 2. Start the container stack
+
+```bash
+make up
+make shell
+```
+
+`make up` runs `docker compose up -d postgres minio nats dev`. `make shell` opens `bash` inside the `dev` service at `/workspace`.
+
+### 3. Verify the workspace
+
+Inside the container shell, confirm the toolchain is available:
+
+```bash
+cargo check --workspace
+cargo test --workspace
+```
+
+## Option 2: Host installation
+
+If you prefer to build directly on your machine, install the following before proceeding:
+
+- Rust stable toolchain via `rustup`
+- Python ≥ 3.10
+- CMake ≥ 3.20 (for FEM only)
+- `nvcc` from the CUDA toolkit (for GPU backends)
+
+## Building the CLI
+
+### Standard build
+
+Build and install the `fullmag` launcher into `.fullmag/local/bin/`:
+
+<CodeGroup>
+
+```bash just
+just build fullmag
+```
+
+```bash make
+make install-cli
+```
+
+</CodeGroup>
+
+The build script auto-detects `nvcc` and CMake. If both are present, it compiles with CUDA support. If not, it falls back to a CPU-only binary — no manual flags needed.
+
+After the build completes, add the launcher to your `PATH`:
+
+```bash
+export PATH="$PWD/.fullmag/local/bin:$PATH"
+fullmag --help
+```
+
+<Tip>
+Add the `export` line to your `.bashrc` or `.zshrc` to persist it across sessions.
+</Tip>
+
+### Static control room build
+
+To embed the Next.js control room as static files inside the launcher bundle:
+
+```bash
+just build fullmag-static
+```
+
+This also runs `make web-build-static-if-needed`, which builds `apps/web` with pnpm and copies the output to `.fullmag/local/web/`.
+
+### Checking the installed path
+
+```bash
+make show-cli-path
+```
+
+This prints the absolute path to the installed `fullmag` binary.
+
+## Installing the Python package
+
+Create a virtual environment and install the `fullmag` Python DSL package in editable mode:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -e packages/fullmag-py
+```
+
+To include the FEM meshing dependencies (gmsh, meshio, scipy, trimesh):
+
+```bash
+pip install -e 'packages/fullmag-py[meshing]'
+```
+
+<Note>
+The Python package is a pure-Python DSL. It does not build any native extensions at install time. The PyO3 bridge (`fullmag-py-core`) is a separate internal crate used only when the Rust host spawns the Python helper.
+</Note>
+
+### Verifying the Python install
+
+Run the package test suite:
+
+```bash
+python -m unittest discover -s packages/fullmag-py/tests -v
+```
+
+Run the IR smoke test against the built CLI binary:
+
+```bash
+python scripts/run_python_ir_smoke.py --cli target/debug/fullmag
+```
+
+## Optional: FEM GPU runtime
+
+The FEM GPU backend requires MFEM, libCEED, hypre, and the CUDA toolkit. These are built inside a dedicated `fem-gpu` container rather than the standard dev container.
+
+### Build the FEM GPU container image
+
+```bash
+make fem-gpu-build
+```
+
+This builds `docker/fem-gpu/Dockerfile`, which includes the full MFEM + libCEED + hypre + CUDA stack.
+
+### Verify the FEM GPU build
+
+```bash
+make fem-gpu-check
+make fem-gpu-test
+```
+
+`fem-gpu-check` runs `cargo +nightly check` with `--features "fem-gpu cuda"`. `fem-gpu-test` runs the FEM regression tests inside the container.
+
+### Export the FEM GPU runtime to the host
+
+To use the FEM GPU backend from the host-side `fullmag` launcher without entering the container:
+
+<CodeGroup>
+
+```bash just
+just build fem-gpu-runtime-host
+```
+
+```bash script
+./scripts/export_fem_gpu_runtime.sh
+```
+
+</CodeGroup>
+
+This exports a self-contained runtime bundle to `.fullmag/runtimes/fem-gpu-host/`. The host `fullmag` launcher wrapper detects this bundle and dispatches FEM GPU invocations to it automatically.
+
+<Warning>
+The FEM backend is functional but carries known limitations in this release. Only `transfer_grid` demag is implemented; Poisson and BEM paths are planned. CUDA kernels are `double` precision only. The eigensolver is a dense O(n³) path practical for ≲ 3,000 DOF. Unsupported configurations are rejected at plan-validation time with a clear error message.
+</Warning>
+
+## Environment variables
+
+These variables are read at runtime by the Fullmag launcher and backend processes. They do not need to be set in `.env` — they are typically passed on the command line or via cluster job scripts.
+
+### Scheduler and threading
+
+| Variable | Purpose |
+|---|---|
+| `FULLMAG_NUM_THREADS` | Worker thread count for the FDM engine (0 = auto-detect) |
+| `FULLMAG_NUMA_NODE` | NUMA node affinity hint for thread binding |
+| `FULLMAG_FFT_BACKEND` | FFT backend selection: `rustfft` (default), `fftw`, or `mkl` |
+| `OMP_NUM_THREADS` | OpenMP thread count (used by MFEM and hypre) |
+| `OMP_PLACES` | Thread placement policy (e.g., `cores`, `threads`) |
+| `OMP_PROC_BIND` | Thread binding strategy (e.g., `close`, `spread`) |
+
+### FEM GPU
+
+| Variable | Purpose |
+|---|---|
+| `FULLMAG_FEM_GPU_INDEX` | GPU device index for the FEM backend |
+| `FULLMAG_CUDA_DEVICE_INDEX` | GPU device index (alias) |
+| `FULLMAG_FEM_MFEM_DEVICE` | MFEM device string (process-global singleton, e.g., `ceed-cuda:/gpu/cuda/shared`) |
+| `FULLMAG_FEM_REQUIRE_CEED` | Set to `1` to require libCEED; fails fast if not available |
+| `FULLMAG_DISABLE_MANAGED_FEM_GPU_RUNTIME` | Set to `1` to suppress the managed FEM GPU runtime bundle even when it is available |
+
+### Python bridge
+
+| Variable | Purpose |
+|---|---|
+| `FULLMAG_PYTHON` | Path to the Python interpreter the Rust host uses to spawn the DSL helper |
+| `PYTHONPATH` | Extended automatically by the launcher wrapper to include `packages/fullmag-py/src` |
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="The launcher fails with 'CUDA not found' or builds without GPU support">
+    The build script probes for `nvcc` at `/usr/local/cuda/bin/nvcc` and then on `PATH`. If CUDA is installed in a non-standard location, set `CUDACXX` before building:
+
+    ```bash
+    CUDACXX=/path/to/nvcc make install-cli
+    ```
+
+    Similarly, set `FULLMAG_CMAKE` if CMake is not on `PATH`.
+  </Accordion>
+  <Accordion title="'cargo: command not found' inside the dev container">
+    The Rust toolchain installs to `/usr/local/cargo`. If the shell profile is not sourced, add it manually:
+
+    ```bash
+    export PATH="/usr/local/cargo/bin:$PATH"
+    ```
+  </Accordion>
+  <Accordion title="Python tests fail with import errors">
+    Make sure the virtual environment is activated and the package is installed in editable mode:
+
+    ```bash
+    . .venv/bin/activate
+    pip install -e 'packages/fullmag-py[meshing]'
+    ```
+
+    Do not install the package without the virtual environment unless you intend a system-wide install.
+  </Accordion>
+  <Accordion title="The FEM GPU container build fails with missing MFEM libraries">
+    The `fem-gpu` Dockerfile fetches and builds MFEM, libCEED, and hypre as part of the image. This requires internet access and can take 20–40 minutes on first build. Run `make fem-gpu-build` with no additional flags and wait for it to complete.
+  </Accordion>
+</AccordionGroup>

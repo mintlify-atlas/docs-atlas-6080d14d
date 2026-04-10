@@ -1,0 +1,81 @@
+---
+title: "What is Fullmag?"
+description: "Fullmag is a physics-first micromagnetics platform with an embedded Python DSL, multi-backend execution (FDM/FEM/CUDA), and a live browser control room."
+---
+
+Fullmag is a micromagnetics simulation platform built around one contract: the shared interface describes a physical problem, not a numerical mesh layout or solver implementation detail. You write Python — Fullmag handles the rest, from validation through GPU execution.
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Run your first micromagnetics simulation in minutes
+  </Card>
+  <Card title="Installation" icon="download" href="/installation">
+    Set up the Fullmag environment and dependencies
+  </Card>
+  <Card title="Python DSL" icon="python" href="/python-dsl/overview">
+    Learn the embedded Python authoring surface
+  </Card>
+  <Card title="Backends" icon="microchip" href="/backends/overview">
+    Understand FDM, FEM, and GPU execution backends
+  </Card>
+</CardGroup>
+
+## What is Fullmag?
+
+Fullmag provides one unified workflow for micromagnetics simulation:
+
+1. **Author** — describe your problem in a Python script using the `fullmag` DSL
+2. **Launch** — run `fullmag script.py` from the command line
+3. **Observe** — watch magnetization evolve live in the browser control room
+4. **Analyze** — inspect artifacts, scalar traces, and field snapshots
+
+The same Python script runs headlessly on a laptop, interactively with the browser control room, or on an HPC cluster via SLURM — without any changes.
+
+## Core concepts
+
+<CardGroup cols={2}>
+  <Card title="ProblemIR" icon="database" href="/api/problem-ir">
+    The canonical intermediate representation validated by Rust
+  </Card>
+  <Card title="Sessions & runs" icon="play" href="/control-room/sessions-and-runs">
+    Runtime lifecycle and artifact tracking model
+  </Card>
+  <Card title="Physics reference" icon="atom" href="/physics/overview">
+    Equations, symbols, and implementation notes
+  </Card>
+  <Card title="API Reference" icon="code" href="/api/geometry">
+    Complete Python API and HTTP control plane docs
+  </Card>
+</CardGroup>
+
+## Architecture overview
+
+```text
+Python script / notebook
+        |
+        v
+fullmag script.py   ← Rust host launcher
+        |
+        +--> Python helper → fullmag DSL → ProblemIR
+        |
+        v
+Rust: validation + normalization + planning
+      |              |              |
+      v              v              v
+   FDM plan      FEM plan      Hybrid plan
+      |              |              |
+      v              v              v
+ CUDA/C++ core  MFEM/libCEED    coupling
+```
+
+## Backend authority
+
+| Method | Production backend | Location |
+|--------|-------------------|----------|
+| FDM CPU/HPC | Rust engine (SoA, threaded FFT, NUMA) | `crates/fullmag-engine` |
+| FDM GPU | Native CUDA FDM | `native/backends/fdm` |
+| FEM CPU/GPU | MFEM-native (hypre, libCEED) | `native/backends/fem` |
+
+<Note>
+The Rust FEM reference in `crates/fullmag-engine` is a validation oracle, not the production CPU path. All production FEM workloads dispatch to MFEM-native.
+</Note>

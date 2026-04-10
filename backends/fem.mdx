@@ -1,0 +1,173 @@
+---
+title: 'FEM backend: finite-element execution'
+description: 'FEM profiles backed by MFEM, libCEED, and hypre; three-level mesh architecture; current maturity limits; Python examples; and GPU environment variables.'
+---
+
+The finite-element method (FEM) backend in Fullmag is built on [MFEM](https://mfem.org), [libCEED](https://libceed.org), and [hypre](https://github.com/hypre-space/hypre). It supports unstructured tetrahedral meshes, allowing simulations on imported geometries that cannot be accurately represented on a Cartesian grid. The FEM backend is functional but carries known limitations documented below.
+
+## FEM profiles
+
+| Dispatch name | Description |
+|---------------|-------------|
+| `fem_cpu_reference` | Rust CPU FEM reference — validation and golden-baseline use only |
+| `fem_cpu_native` | MFEM-native CPU production |
+| `fem_gpu_native` | MFEM-native GPU production (CUDA) |
+
+The Rust reference (`fem_cpu_reference`) is not the production CPU path. It serves as a golden baseline for regression tests and as the validation oracle for FDM↔FEM parity checks. All production FEM workloads — CPU and GPU — dispatch to the MFEM-native backends.
+
+## Three-level mesh architecture
+
+FEM meshing in Fullmag operates on three distinct semantic levels:
+
+<Steps>
+  <Step title="Universe mesh config">
+    The study-level meshing policy for the air/domain region. Controls how the surrounding computational domain is discretized. Air/domain meshing is typically coarser than object meshing, with a configurable `airbox_hmax_factor`.
+  </Step>
+  <Step title="Per-object mesh config">
+    An independent meshing policy for each ferromagnetic object. Users can tune the mesh of one body without affecting another. Each object uses a `PerObjectMeshRecipe` that controls element size (`hmax`), boundary layers, meshing algorithms, and quality settings.
+  </Step>
+  <Step title="Final shared-domain solver mesh">
+    One conforming FEM mesh assembled from Universe + all objects. The UI and planner may allow inspecting individual meshes, but the solver always operates on this single shared-domain mesh. Viewport visibility and isolate mode are rendering concerns only — they never change solver physics or remove domains from the actual FEM problem.
+  </Step>
+</Steps>
+
+This architecture is non-negotiable. Any refactor that collapses these three levels into one anonymous mesh blob is an architectural regression.
+
+## Selecting the FEM backend from Python
+
+### Flat-script API
+
+```python
+import fullmag as fm
+
+study = fm.study("nanoflower_fem")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.universe(
+    mode="auto",
+    size=(4e-7, 4e-7, 4e-7),
+    center=(0, 0, 0),
+    airbox_hmax=8e-8,
+)
+
+body = study.geometry(
+    fm.ImportedGeometry(source="nanoflower.stl", name="body", scale=1e-9),
+    name="body",
+)
+body.Ms = 752000
+body.Aex = 1.55e-11
+body.alpha = 0.1
+body.m = fm.random(seed=1)
+
+body.mesh(hmax=20e-9, order=1, size_from_curvature=1)
+study.build_domain_mesh()
+
+study.demag(realization="poisson_robin")
+study.b_ext(0.0001, theta=0, phi=0)
+study.solver(max_error=1e-6, integrator="rk45")
+study.tableautosave(1e-13)
+study.eigenmodes(count=20, target="lowest", include_demag=True)
+```
+
+### Problem API
+
+```python
+import fullmag as fm
+
+body = fm.ImportedGeometry(source="body.stl", name="body", scale=1e-9)
+mat = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5)
+magnet = fm.Ferromagnet(name="body", geometry=body, material=mat, m0=fm.init.random(seed=1))
+
+problem = fm.Problem(
+    name="fem_exchange_demag",
+    magnets=[magnet],
+    energy=[fm.Exchange(), fm.Demag(), fm.Zeeman(B=(0.0, 0.0, 0.05))],
+    study=fm.Relaxation(outputs=[fm.SaveScalar("E_total", every=10e-12)]),
+    discretization=fm.DiscretizationHints(
+        fem=fm.FEM(order=1, hmax=20e-9),
+    ),
+)
+
+result = fm.Simulation(problem, backend="fem").run(until=5e-10)
+```
+
+## Current FEM maturity (Etap A4 — transitional)
+
+<Warning>
+The FEM backend is functional but carries known limitations enforced at plan-validation time. Unsupported configurations are rejected with clear error messages rather than silently degraded.
+</Warning>
+
+| Limitation | Detail |
+|------------|--------|
+| Demag realization | Only `transfer_grid` (uniform FFT tensor) is implemented. Direct Poisson and BEM paths are planned. |
+| CUDA precision | Double precision only. Float kernels are not yet available. |
+| Eigensolver | Dense O(n³) path via cuSolverDN `Dsygvd`. Practical for ≲ 3 000 DOF. A sparse/Krylov path is planned. |
+| GPU selection | Controlled via `gpu_device_index` in `FemPlanIR` or environment variables. |
+
+These constraints are checked before execution begins. If your problem exceeds the eigensolver DOF limit or requests single precision on GPU, the planner rejects it with a descriptive error.
+
+## Environment variables
+
+| Variable | Purpose |
+|----------|---------|
+| `FULLMAG_FEM_GPU_INDEX` | Index of the GPU device the FEM backend should use |
+| `FULLMAG_CUDA_DEVICE_INDEX` | Alternative device index variable (same effect as `FULLMAG_FEM_GPU_INDEX`) |
+| `FULLMAG_FEM_MFEM_DEVICE` | MFEM device string (process-global singleton, e.g. `cuda`, `cpu`) |
+
+```bash
+FULLMAG_FEM_GPU_INDEX=1 FULLMAG_FEM_MFEM_DEVICE=cuda fullmag task.py --backend fem
+```
+
+## Building the FEM GPU container
+
+The FEM GPU backend requires a managed runtime container that bundles CUDA, MFEM, libCEED, hypre, Rust nightly, and Node.js for the control room stack.
+
+<Steps>
+  <Step title="Build the fem-gpu container">
+    ```bash
+    make fem-gpu-build
+    # or via just:
+    just build fem-gpu-runtime
+    ```
+  </Step>
+  <Step title="Verify the build">
+    ```bash
+    make fem-gpu-check
+    ```
+    This runs `cargo check` inside the container with `FULLMAG_USE_MFEM_STACK=ON` and the `cuda fem-gpu` feature flags.
+  </Step>
+  <Step title="Run the FEM GPU tests">
+    ```bash
+    make fem-gpu-test
+    ```
+    Executes the native FEM test suite inside the container, including the FEM/CPU reference parity check.
+  </Step>
+  <Step title="Export the runtime bundle for host use">
+    ```bash
+    just build fem-gpu-runtime-host
+    just package fullmag
+    ```
+    Builds the FEM GPU binary inside the container, then exports a relocatable host-side runtime bundle to `.fullmag/runtimes/` and a package staging directory to `.fullmag/dist/`.
+  </Step>
+</Steps>
+
+<Tip>
+On workstations, the canonical install path is `make install-cli` or `just build fullmag`. When `nvcc` and `cmake` are present on the host, the build automatically attempts `cuda fem-gpu` features. If the full MFEM stack is unavailable on the host, it falls back to a CUDA-only launcher and optionally exports the managed FEM GPU runtime from the Docker container.
+</Tip>
+
+## FEM acceptance matrix (E3 — FEM CPU/HPC)
+
+| Item | Description |
+|------|-------------|
+| C1 | Authoritative backend decision documented |
+| C2 | Reference semantics validated |
+| C3 | No-alloc integrator workspace |
+| C4 | Assembly improvement |
+| C5 | CG workspace |
+| C6 | Demag realization policy |
+| C7 | Transfer-grid cache |
+| C8 | Operator mode dispatch |
+| C9 | Data-flow audit |
+| C10 | Production backend IDs |
+
+All items above are currently satisfied.

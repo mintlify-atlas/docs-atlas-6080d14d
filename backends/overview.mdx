@@ -1,0 +1,115 @@
+---
+title: 'Backends overview: FDM, FEM, and GPU paths'
+description: 'How Fullmag dispatches physics problems to backends, which dispatch names are available, and how to select a backend from Python or the CLI.'
+---
+
+Fullmag is built around a single contract: the shared interface describes a physical problem, not a numerical mesh layout. You write `Exchange`, `Demag`, and `Zeeman` terms — Fullmag resolves those into the appropriate solver path. This backend neutrality principle means the same Python script can target a CPU reference run, a threaded HPC node, or a GPU-accelerated FEM solver without rewriting the physics description.
+
+## Backend authority table
+
+Each solver method has one authoritative production backend and one reference/validation backend.
+
+### FDM (finite-difference method)
+
+| Role | Backend | Location |
+|------|---------|----------|
+| Production CPU/HPC | Rust engine (SoA, threaded FFT, NUMA-aware) | `crates/fullmag-engine` |
+| Production GPU | Native CUDA FDM | `native/backends/fdm` |
+| Reference/validation | Rust CPU reference (sequential) | `crates/fullmag-engine` |
+
+### FEM (finite-element method)
+
+| Role | Backend | Location |
+|------|---------|----------|
+| Production CPU/GPU | MFEM-native (hypre, libCEED) | `native/backends/fem` |
+| Reference/validation | Rust CPU FEM reference | `crates/fullmag-engine/src/fem.rs` |
+
+<Note>
+The Rust FEM reference is not the production CPU path. It serves as a golden baseline for regression tests, a validation oracle for FDM↔FEM parity checks, and a lightweight development and debugging tool. All production FEM workloads dispatch to MFEM-native.
+</Note>
+
+## Dispatch names
+
+Runtime dispatch uses explicit backend identifiers. These names appear in planning summaries, provenance records, and error messages.
+
+| Dispatch name | Description |
+|---------------|-------------|
+| `fdm_cpu_reference` | Rust FDM sequential reference |
+| `fdm_cpu_hpc` | Rust FDM production (SoA + threaded FFT + NUMA) |
+| `fem_cpu_reference` | Rust FEM reference |
+| `fem_cpu_native` | MFEM-native CPU production |
+| `fem_gpu_native` | MFEM-native GPU production |
+
+## Selecting a backend
+
+### Python API
+
+Pass the `backend=` argument to `fm.Simulation`, or configure it through `RuntimeSelection` on the `Problem`.
+
+```python
+import fullmag as fm
+
+problem = fm.Problem(
+    name="exchange_relax",
+    magnets=[...],
+    energy=[fm.Exchange(), fm.Demag()],
+    study=fm.Relaxation(outputs=[...]),
+    discretization=fm.DiscretizationHints(
+        fdm=fm.FDM(cell=(4e-9, 4e-9, 4e-9)),
+    ),
+)
+
+# Select FDM explicitly
+result = fm.Simulation(problem, backend="fdm").run(until=5e-10)
+
+# Select FEM explicitly
+result = fm.Simulation(problem, backend="fem").run(until=5e-10)
+
+# Let the planner choose (resolves to fdm during bootstrap)
+result = fm.Simulation(problem, backend="auto").run(until=5e-10)
+```
+
+### CLI flags
+
+The `fullmag` launcher accepts `--backend`, `--mode`, and `--precision` directly:
+
+```bash
+fullmag script.py --backend fdm --mode strict --precision double
+fullmag script.py --backend fem --mode extended --precision double
+fullmag script.py --headless --backend fdm
+```
+
+Available values:
+
+- `--backend`: `auto`, `fdm`, `fem`, `hybrid`
+- `--mode`: `strict`, `extended`, `hybrid`
+- `--precision`: `single`, `double`
+
+## Execution modes
+
+| Mode | Meaning |
+|------|---------|
+| `strict` | Backend-neutral semantics only. The problem must be expressible without any backend-specific features. |
+| `extended` | Reserved for backend-specific features explicitly opted into by the user. |
+| `hybrid` | Explicit opt-in for hybrid FDM+FEM configurations. Requires `hybrid` backend. |
+
+<Note>
+`backend="auto"` resolves to `fdm` for `strict` and `extended` modes during bootstrap planning. It does not resolve to `hybrid` implicitly — hybrid execution is always a deliberate opt-in.
+</Note>
+
+## Explore the backends
+
+<CardGroup cols={2}>
+  <Card title="FDM backend" icon="grid-2" href="/backends/fdm">
+    Finite-difference execution: CPU reference and HPC production profiles, cell size configuration, and thread controls.
+  </Card>
+  <Card title="FEM backend" icon="triangle" href="/backends/fem">
+    Finite-element execution: MFEM + libCEED + hypre, mesh levels, maturity status, and environment variables.
+  </Card>
+  <Card title="CUDA GPU acceleration" icon="microchip" href="/backends/cuda-gpu">
+    CUDA FDM and FEM GPU paths, precision status, feature flags, and device selection.
+  </Card>
+  <Card title="HPC cluster execution" icon="server" href="/backends/hpc-cluster">
+    SLURM launch templates, build profiles, environment variables, and container packaging for cluster runs.
+  </Card>
+</CardGroup>

@@ -1,0 +1,293 @@
+---
+title: "Zeeman field and Dzyaloshinskii-Moriya interaction"
+description: "External field coupling, interfacial and bulk DMI energy densities, boundary conditions, and the fm.Zeeman, fm.InterfacialDMI, and fm.BulkDMI Python APIs."
+---
+
+This page covers two distinct physics terms that are often combined in chiral-magnet and
+thin-film problems: the Zeeman coupling to an applied external field, and the
+Dzyaloshinskii–Moriya interaction (DMI) responsible for chiral spin textures such as Néel
+skyrmions and Bloch helices. Both terms are local in the FDM sense — they require only
+cell-local or nearest-neighbor arithmetic and do not involve global solves or FFT pipelines.
+
+## Zeeman field
+
+### Physical model
+
+The Zeeman (external-field) energy is
+
+```
+E_ext[m] = -μ₀ ∫_Ω M · H_ext dV
+          = -μ₀ ∫_Ω Ms · m · H_ext dV
+```
+
+where `H_ext` [A/m] is the externally applied magnetic field. The effective field contribution
+is simply the field itself — no differential operator is involved:
+
+```
+H_ext,i = H_ext(r_i, t)
+```
+
+This is architecturally important: unlike exchange or demag, the Zeeman term does not produce a
+field from the magnetization. It is a **sampled or analytic vector field** that is added directly
+to the effective field sum.
+
+### Discrete energy
+
+The discrete Zeeman energy at each FDM cell is:
+
+```
+E_ext,h = -μ₀ Σ_i  V_i · Ms,i · m_i · H_ext,i
+```
+
+### API note: B vs H
+
+The current public constructor uses `Zeeman(B=...)`, suggesting a magnetic flux density in
+tesla. Because the solver internally works with the field `H_ext` in A/m, the planner applies
+the vacuum conversion:
+
+```
+H_ext = B / μ₀
+```
+
+and records this conversion in provenance. A future API cleanup will introduce an explicit unit
+tag or prefer `H=` as the parameter name.
+
+<Warning>
+  `Zeeman(B=(Bx, By, Bz))` interprets the input as a flux density in tesla and divides by
+  `μ₀` to obtain `H_ext`. The solver and all output fields (`H_ext`, `E_ext`) use SI units
+  of A/m and J respectively.
+</Warning>
+
+### Python API
+
+```python
+import fullmag as fm
+
+fm.Zeeman(B=(0.0, 0.0, 0.05))   # 50 mT along z
+```
+
+A uniform static field is broadcast to all cells with no per-cell storage overhead. The
+canonical output names are `H_ext` (A/m) and `E_ext` (J).
+
+---
+
+## Interfacial DMI
+
+### Physical model
+
+Interfacial DMI arises in magnetic thin films grown on heavy-metal substrates that break
+inversion symmetry at the interface. With the interface symmetry axis fixed to `+z`, the
+energy density is:
+
+```
+w_iDMI = D [ mz ∇·m - (m·∇)mz ]
+        = D ( mz ∂x mx - mx ∂x mz  +  mz ∂y my - my ∂y mz )
+```
+
+where `D` [J/m²] is the interfacial DMI constant. The corresponding effective field is:
+
+```
+H_iDMI = (2D / μ₀ Ms) [ ∇mz - (∇·m) ẑ ]
+```
+
+In component form:
+
+```
+(H_iDMI)_x = c · ∂x mz
+(H_iDMI)_y = c · ∂y mz
+(H_iDMI)_z = -c · (∂x mx + ∂y my)
+```
+
+where `c = 2D / (μ₀ Ms)`. Only in-plane derivatives appear because of the `+z` interface
+symmetry frozen in the first implementation. No `z`-derivatives enter the interfacial term.
+
+### Boundary condition
+
+At free surfaces, interfacial DMI modifies the exchange Neumann condition. The combined
+exchange + DMI free-boundary stationarity condition is:
+
+```
+2A ∂ν m + D [ (ẑ × ν̂) × m ] = 0
+```
+
+where `ν̂` is the outward unit normal. This generates ghost-cell corrections for axis-aligned
+boundaries. At `x_min` (ν̂ = −x̂):
+
+```
+m_ghost = [ mx + κx mz,  my,  mz − κx mx ]     κx = D Δx / (2A)
+```
+
+At `x_max` (ν̂ = +x̂):
+
+```
+m_ghost = [ mx − κx mz,  my,  mz + κx mx ]
+```
+
+Analogous formulas apply at `y_min` and `y_max`. At `z`-normal surfaces the first
+implementation retains pure exchange Neumann closure.
+
+<Note>
+  The interfacial DMI boundary condition is not optional. It is the physical source of chiral
+  edge tilts in thin-film skyrmion hosts and must be realized in the FDM boundary closure.
+  Ignoring it reduces to pure-exchange Neumann, which gives incorrect boundary canting.
+</Note>
+
+### Symbols and SI units
+
+| Symbol | Meaning | Unit |
+|--------|---------|------|
+| `D` | Interfacial DMI constant | J/m² |
+| `A` | Exchange stiffness | J/m |
+| `Ms` | Saturation magnetization | A/m |
+| `H_iDMI` | Interfacial DMI effective field | A/m |
+| `E_iDMI` | Interfacial DMI energy | J |
+| `ν̂` | Outward unit normal | 1 |
+| `κx = D Δx / (2A)` | Boundary coupling parameter | 1 |
+
+### Python API
+
+```python
+fm.InterfacialDMI(D=3e-3)   # D in J/m²
+```
+
+The axis is currently fixed to `+z`. A future extension will accept `axis=(nx, ny, nz)` once
+both FDM and FEM backends can honor it consistently.
+
+---
+
+## Bulk DMI
+
+### Physical model
+
+Bulk DMI arises in non-centrosymmetric cubic (B20-type) materials such as MnSi and FeGe. The
+continuum energy uses a fully three-dimensional Lifshitz invariant:
+
+```
+E_bDMI[m] = D ∫_Ω m · (∇ × m) dV
+```
+
+Expanded in Cartesian components:
+
+```
+m · (∇ × m) = mx (∂y mz − ∂z my)
+             + my (∂z mx − ∂x mz)
+             + mz (∂x my − ∂y mx)
+```
+
+The effective field is proportional to the curl of the magnetization:
+
+```
+H_bDMI = −(2D / μ₀ Ms) (∇ × m)
+```
+
+In component form:
+
+```
+(H_bDMI)_x = c · (∂y mz − ∂z my)
+(H_bDMI)_y = c · (∂z mx − ∂x mz)
+(H_bDMI)_z = c · (∂x my − ∂y mx)
+```
+
+where `c = −2D / (μ₀ Ms)`. Unlike interfacial DMI, bulk DMI uses **all three spatial
+directions**, so the halo/ghost treatment must be correct on all six domain faces.
+
+### Boundary condition
+
+The free-boundary stationarity condition for exchange + bulk DMI is:
+
+```
+2A ∂ν m + D (m × ν̂) = 0
+```
+
+The ghost-cell closure is:
+
+```
+m_ghost = m_b − λ (m_b × ν̂),    λ = D Δν / (2A)
+```
+
+At `x_min` (ν̂ = −x̂), where `m_b × ν̂ = (0, −mz, my)`:
+
+```
+m_ghost = [ mx,  my + κx mz,  mz − κx my ]     κx = D Δx / (2A)
+```
+
+Analogous formulas hold on all six faces.
+
+### Comparison with interfacial DMI
+
+| Property | Interfacial DMI | Bulk DMI |
+|----------|----------------|----------|
+| Symmetry | 2D surface (film/substrate interface) | 3D isotropic cubic |
+| Energy | `D (mz ∇·m − (m·∇)mz)` | `D m·(∇×m)` |
+| Preferred texture | Néel-like chiral walls / skyrmions | Bloch-like helices / skyrmions |
+| Field | `(2D/μ₀Ms) [∇mz − (∇·m)ẑ]` | `−(2D/μ₀Ms) ∇×m` |
+| Active derivatives | In-plane only (`x`, `y`) | All three (`x`, `y`, `z`) |
+| `D` unit | J/m² | J/m² |
+
+### Python API
+
+```python
+fm.BulkDMI(D=1.5e-3)   # D in J/m²
+```
+
+<Note>
+  `fm.BulkDMI` is specified in the shared-semantics layer and is expressible in `ProblemIR`,
+  but FDM and FEM executable support is deferred to a future milestone. The planner will
+  return an honest planning error if bulk DMI is requested in a currently unsupported backend
+  mode.
+</Note>
+
+---
+
+## Combined example
+
+The following example uses Zeeman and interfacial DMI together in a thin-film relaxation study:
+
+```python
+import fullmag as fm
+
+film = fm.Box(size=(128e-9, 64e-9, 4e-9), name="film")
+mat = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5)
+magnet = fm.Ferromagnet(
+    name="film",
+    geometry=film,
+    material=mat,
+    m0=fm.init.random(seed=99),
+)
+
+problem = fm.Problem(
+    name="idmi_zeeman_relax",
+    magnets=[magnet],
+    energy=[
+        fm.Exchange(),
+        fm.Demag(),
+        fm.Zeeman(B=(0.0, 0.0, 0.05)),    # 50 mT out-of-plane
+        fm.InterfacialDMI(D=3e-3),         # D = 3 mJ/m²
+    ],
+    study=fm.Relaxation(
+        algorithm="projected_gradient_bb",
+        torque_tolerance=1e-4,
+        max_steps=50_000,
+        dynamics=fm.LLG(fixed_timestep=1e-13),
+        outputs=[
+            fm.SaveField("m", every=100e-12),
+            fm.SaveScalar("E_ex", every=10e-12),
+            fm.SaveScalar("E_demag", every=10e-12),
+            fm.SaveScalar("E_ext", every=10e-12),
+        ],
+    ),
+    discretization=fm.DiscretizationHints(
+        fdm=fm.FDM(cell=(2e-9, 2e-9, 4e-9)),
+    ),
+)
+
+result = fm.Simulation(problem, backend="fdm").run(until=5e-9)
+```
+
+## Validation
+
+| Term | Analytical check |
+|------|-----------------|
+| Zeeman | Uniform magnetization with high damping must relax toward the external field direction. |
+| Interfacial DMI | Uniform `m` must give `H_iDMI = 0`, `E_iDMI = 0`. A 1D Néel spiral `m(x) = (sin qx, 0, cos qx)` must give constant `w_iDMI = Dq`. Flipping `D → −D` must flip chirality. |
+| Bulk DMI | Uniform `m` must give `H_bDMI = 0`, `E_bDMI = 0`. A 1D Bloch spiral `m(z) = (cos qz, sin qz, 0)` must give `w_bDMI = −Dq`. Flipping `D → −D` must flip chirality. |

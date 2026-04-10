@@ -1,0 +1,219 @@
+---
+title: "Exchange interaction: energy and FDM stencil"
+description: "Exchange energy density, the FDM finite-difference Laplacian, boundary conditions, exchange length validation, and the fm.Exchange() Python API."
+---
+
+The ferromagnetic exchange interaction is the quantum-mechanical tendency of neighboring spins to
+align parallel. In the continuum micromagnetic model it penalizes spatial variation of the
+magnetization direction and sets the characteristic length scale at which spin configurations
+vary. Exchange is the simplest and numerically cheapest interaction in Fullmag, and it is the
+only term present in the first public-executable engine slice.
+
+## Physical model
+
+### State variable
+
+The state variable is the **reduced magnetization**
+
+```
+m(r, t) = M(r, t) / Ms,    ||m|| = 1
+```
+
+where `M` is the physical magnetization in A/m and `Ms` is the saturation magnetization in A/m.
+The constraint `||m|| = 1` is enforced after every integration step.
+
+### Exchange energy density
+
+The exchange energy is
+
+```
+E_ex[m] = ∫_Ω A(r) |∇m|² dV
+         = ∫_Ω A(r) (|∂_x m|² + |∂_y m|² + |∂_z m|²) dV
+```
+
+where `A` [J/m] is the exchange stiffness constant. For a uniform material this energy is
+minimized by a spatially uniform magnetization.
+
+### Exchange effective field
+
+Taking the variational derivative of `E_ex` with respect to `m` and applying integration by
+parts gives
+
+```
+H_ex = (2 / μ₀ Ms) ∇·(A ∇m)
+```
+
+For spatially constant `A` this reduces to
+
+```
+H_ex = (2A / μ₀ Ms) ∇²m
+```
+
+in units of A/m. The sign convention matches the Boris reference solver: substituting
+`M = Ms m` into the Boris formula `H_ex = (2A / μ₀ Ms²) ∇²M` recovers the same expression.
+
+### Boundary condition
+
+The free-surface (Brown) boundary condition follows from the vanishing of the surface term in
+the integration by parts:
+
+```
+∂ₙm|_∂Ω = 0   (homogeneous Neumann)
+```
+
+This states that no exchange flux crosses a free surface — the physical condition that
+there are no spins outside the magnet to exchange-couple with.
+
+## Symbols and SI units
+
+| Symbol | Meaning | Unit |
+|--------|---------|------|
+| `m` | Reduced magnetization | 1 (dimensionless) |
+| `M` | Magnetization density | A/m |
+| `Ms` | Saturation magnetization | A/m |
+| `A` | Exchange stiffness | J/m |
+| `μ₀` | Vacuum permeability | N/A² = T·m/A |
+| `H_ex` | Exchange effective field | A/m |
+| `E_ex` | Exchange energy | J |
+| `Δx, Δy, Δz` | FDM cell sizes | m |
+
+## FDM implementation
+
+### Discrete energy from face fluxes
+
+The reference FDM discretization derives the exchange field from a **face-based discrete
+energy** rather than a naive cell-local formula. For a face `f` shared by neighboring magnetic
+cells `i` and `j` with face area `S_f` and center-to-center distance `d_f`:
+
+```
+E_ex,h = Σ_f  A_f · (S_f / d_f) · ||m_j - m_i||²
+```
+
+This formula handles non-cubic cells, spatially varying `A`, and material interfaces correctly.
+Differentiating with respect to the vector at cell `i` gives the discrete exchange field:
+
+```
+H_ex,i = (2 / μ₀ Ms,i V_i) Σ_{f=i|j}  A_f · (S_f / d_f) · (m_j - m_i)
+```
+
+### Uniform-material central-difference stencil
+
+For a uniform magnetic material on a rectangular grid this collapses to the familiar
+second-order central-difference Laplacian:
+
+```
+H_ex,ijk = (2A / μ₀ Ms) · (
+    (m_{i+1,j,k} - 2m_{i,j,k} + m_{i-1,j,k}) / Δx²
+  + (m_{i,j+1,k} - 2m_{i,j,k} + m_{i,j-1,k}) / Δy²
+  + (m_{i,j,k+1} - 2m_{i,j,k} + m_{i,j,k-1}) / Δz²
+)
+```
+
+### Boundary treatment
+
+At a free surface, the Neumann condition `∂ₙm = 0` is enforced by **replicating the boundary
+cell value** into the ghost cell:
+
+```
+m_ghost = m_boundary    (plateau extension, not mirror reflection)
+```
+
+This makes the exterior-face contribution zero — equivalent to the `delsq_neu` operator used
+by Boris. Using the symmetric mirror `m_ghost = m_{boundary−1}` would incorrectly double the
+boundary contribution and is not used.
+
+### Heterogeneous exchange at material interfaces
+
+At a magnetic interface the face coefficient should be the **harmonic mean** of the two
+adjacent cell values:
+
+```
+A_f = 2 A_i A_j / (A_i + A_j)
+```
+
+This is consistent with diffusive flux continuity. The incorrect alternative — applying
+`A_i ∇_h² m_i` per cell — does not handle material jumps correctly and must not be used.
+
+<Warning>
+  Heterogeneous exchange must use the face-based form. Cell-local stencils with a
+  single material coefficient mishandle interfaces and produce physically incorrect
+  near-interface fields.
+</Warning>
+
+## Validation: exchange length
+
+A useful analytical quantity is the **exchange length**:
+
+```
+l_ex = sqrt(2A / μ₀ Ms²)
+```
+
+For Permalloy (`A = 13 pJ/m`, `Ms = 800 kA/m`) this gives `l_ex ≈ 5.7 nm`. The FDM cell size
+should be smaller than `l_ex` for accurate exchange fields; typical cell sizes for Py are 2–5 nm.
+
+Key analytical checks:
+- A **uniform magnetization** must give `H_ex = 0` and `E_ex = 0`.
+- A **one-dimensional sinusoidal state** `m(x) = (cos kx, sin kx, 0)` must satisfy
+  `H_ex = -(2A / μ₀ Ms) k² m`.
+
+## Python API
+
+The exchange interaction is added to a `Problem` by including `fm.Exchange()` in the
+`energy` list. The exchange stiffness and saturation magnetization are read from the
+`fm.Material` object assigned to each ferromagnet.
+
+```python
+import fullmag as fm
+
+strip = fm.Box(size=(200e-9, 20e-9, 5e-9), name="strip")
+mat = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5)
+magnet = fm.Ferromagnet(
+    name="strip",
+    geometry=strip,
+    material=mat,
+    m0=fm.init.random(seed=42),
+)
+
+problem = fm.Problem(
+    name="exchange_relax",
+    magnets=[magnet],
+    energy=[fm.Exchange()],
+    study=fm.Relaxation(
+        algorithm="llg_overdamped",
+        torque_tolerance=5e-2,
+        energy_tolerance=1e-21,
+        max_steps=50_000,
+        dynamics=fm.LLG(fixed_timestep=1e-13),
+        outputs=[
+            fm.SaveField("m", every=100e-12),
+            fm.SaveField("H_ex", every=100e-12),
+            fm.SaveScalar("E_ex", every=10e-12),
+        ],
+    ),
+    discretization=fm.DiscretizationHints(
+        fdm=fm.FDM(cell=(2e-9, 2e-9, 5e-9)),
+    ),
+)
+
+result = fm.Simulation(problem, backend="fdm").run(until=2e-9)
+```
+
+<Tip>
+  The cell size `(2e-9, 2e-9, 5e-9)` is chosen so that the in-plane dimensions are well below
+  the exchange length for Permalloy (~5.7 nm), while the thickness cell matches the physical
+  film thickness.
+</Tip>
+
+## Canonical output names
+
+| Name | Description |
+|------|-------------|
+| `H_ex` | Exchange effective field vector field, A/m |
+| `E_ex` | Total exchange energy scalar, J |
+
+<Note>
+  `fm.Exchange()` takes no constructor arguments. All physical parameters — `Ms`, `A`, and
+  `alpha` — are read from the `fm.Material` assigned to each `fm.Ferromagnet`. This keeps
+  the energy term backend-neutral and ensures that the same `Exchange` object is valid for
+  both FDM and future FEM backends.
+</Note>

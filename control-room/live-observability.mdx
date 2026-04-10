@@ -1,0 +1,247 @@
+---
+title: "Live observability and field streaming"
+description: "Fullmag streams session state over a WebSocket, delivering scalar updates as JSON and heavy field vectors as binary frames for a responsive control room."
+---
+
+The Fullmag control room receives live simulation data through a WebSocket connection at `ws://localhost:8080/ws/live/current`. As the solver advances through each time step, the Rust control plane publishes a canonical `session_state` message that the browser uses to update every panel — field views, scalar traces, artifact lists, and session status — from one coherent snapshot. Heavy preview vectors are delivered as **binary WebSocket frames** rather than inline JSON arrays, preventing large field payloads from blocking the text event channel.
+
+## WebSocket stream: `/ws/live/current`
+
+The stream carries a mixed sequence of text and binary frames.
+
+| Frame type | Content | Purpose |
+|---|---|---|
+| Text (JSON) | `session_state` envelope | Lifecycle updates, scalar rows, engine log, quantity registry, artifact index, display selection, preview metadata |
+| Binary | Raw `f64` vector data | Heavy preview field vectors identified by `vector_payload_id` in the preceding text frame |
+
+### `session_state` message structure
+
+Every text frame on `/ws/live/current` is a `session_state` event. It carries the full current snapshot in one object so the browser never needs to reconcile partial updates:
+
+```json
+{
+  "kind": "session_state",
+  "state": {
+    "session_protocol_version": "2026-04-04",
+    "capability_profile_version": "2026-04-04",
+    "session": { ... },
+    "run": { ... },
+    "live_state": {
+      "status": "running",
+      "updated_at_unix_ms": 1712345678000,
+      "latest_step": {
+        "step": 142,
+        "time": 1.42e-10,
+        "dt": 1e-12,
+        "e_ex": -2.31e-18,
+        "e_demag": 1.05e-17,
+        "e_ext": 0.0,
+        "e_total": 8.19e-18,
+        "max_dm_dt": 3.2e8,
+        "max_h_eff": 4.1e5,
+        "max_h_demag": 2.7e5,
+        "wall_time_ns": 415000000,
+        "grid": [100, 20, 5],
+        "finished": false
+      }
+    },
+    "runtime_status": {
+      "kind": "running",
+      "code": "running",
+      "is_busy": true,
+      "can_accept_commands": false
+    },
+    "scalar_rows": [ ... ],
+    "quantities": [ ... ],
+    "artifacts": [ ... ],
+    "display_selection": { ... },
+    "preview_config": { ... },
+    "preview": { ... }
+  }
+}
+```
+
+### Binary preview frames
+
+When a field preview is ready, the text frame includes a `preview` object with a non-null `vector_payload_id`. The binary frame carrying the raw `f64` vectors arrives immediately after and is identified by matching that payload id. This design avoids embedding large flat arrays in JSON while still keeping field delivery synchronised with state updates.
+
+```json
+"preview": {
+  "kind": "spatial",
+  "display_kind": "vector_field",
+  "quantity": "m",
+  "component": "3D",
+  "vector_payload_id": 47,
+  "scalar_field": [...],
+  "min": -1.0,
+  "max": 1.0,
+  "preview_grid": [50, 10, 5],
+  ...
+}
+```
+
+<Note>
+  Heavy field payloads are never pushed through the main event stream by default. The stream carries lifecycle updates, diagnostics, scalar step stats, log lines, and availability notices. Full field data is fetched on demand through the run endpoints or delivered as binary WebSocket frames for the active live preview.
+</Note>
+
+## Observable quantities
+
+The control room is quantity-driven: the available set is determined by what the solver has implemented and reported, not hardcoded to a single field. Each `session_state` message includes a `quantities` array that the browser uses to populate the quantity selector.
+
+### Vector fields
+
+| ID | Label | Unit | Domain |
+|---|---|---|---|
+| `m` | Magnetization | dimensionless | Magnetic objects only |
+| `H_ex` | Exchange Field | A/m | Full domain |
+| `H_demag` | Demagnetization Field | A/m | Full domain |
+| `H_ext` | External Field | A/m | Full domain |
+| `H_ant` | Antenna Field | A/m | Full domain |
+| `H_eff` | Effective Field | A/m | Full domain |
+| `H_ani` | Anisotropy Field | A/m | Full domain |
+| `H_dmi` | DMI Field | A/m | Full domain |
+| `H_mel` | Magnetoelastic Field | A/m | Full domain |
+| `H_ani_cubic` | Cubic Anisotropy Field | A/m | Full domain |
+| `H_dmi_bulk` | Bulk DMI Field | A/m | Full domain |
+| `H_oe` | Oersted Field | A/m | Full domain |
+| `H_therm` | Thermal Noise Field | A/m | Full domain |
+
+### Global scalars
+
+| ID | Label | Unit | Scalar metric key |
+|---|---|---|---|
+| `E_ex` | Exchange Energy | J | `e_ex` |
+| `E_demag` | Demagnetization Energy | J | `e_demag` |
+| `E_ext` | External Energy | J | `e_ext` |
+| `E_total` | Total Energy | J | `e_total` |
+
+<Tip>
+  The `available` flag in each `QuantityDescriptor` tells the browser whether a quantity has actually been emitted by the current run. The browser must not synthesise or display quantities that are not present in the registry for the active session.
+</Tip>
+
+### Quantity descriptor shape
+
+```json
+{
+  "id": "H_ex",
+  "label": "Exchange Field",
+  "kind": "vector_field",
+  "unit": "A/m",
+  "location": "cell",
+  "available": true,
+  "interactive_preview": true,
+  "quick_access_label": "H_ex"
+}
+```
+
+For FEM runs the `location` field changes from `cell` to `node`. The quantity identity and kind remain the same across backends.
+
+## Output directives that feed the control room
+
+Output directives in your Python script are the primary way to populate the control room with field frames and scalar traces.
+
+<CodeGroup>
+```python Save a field every 1 ps
+fm.SaveField("m", every=1e-12)
+fm.SaveField("H_ex", every=1e-12)
+```
+
+```python Save a scalar every 1 ps
+fm.SaveScalar("E_ex", every=1e-12)
+```
+
+```python Full example with multiple outputs
+problem = fm.Problem(
+    name="exchange_relax",
+    magnets=[mag],
+    energy=[fm.Exchange(), fm.Demag(), fm.Zeeman(H=(0, 0, 1e5))],
+    study=fm.TimeEvolution(
+        dynamics=fm.LLG(integrator="heun", fixed_timestep=1e-13),
+        until=2e-9,
+        outputs=[
+            fm.SaveField("m", every=1e-12),
+            fm.SaveField("H_ex", every=1e-12),
+            fm.SaveScalar("E_ex", every=1e-12),
+        ],
+    ),
+    discretization=fm.DiscretizationHints(
+        fdm=fm.FDM(cell=(2e-9, 2e-9, 2e-9)),
+    ),
+)
+```
+</CodeGroup>
+
+Each `SaveField` directive writes field frames to the run's artifact directory and also triggers live preview delivery to the control room for the currently selected quantity. Each `SaveScalar` contributes rows to the scalar trace panels.
+
+## Scalar traces
+
+The `scalar_rows` array in every `session_state` message carries the complete per-step history recorded so far. Each row contains:
+
+| Field | Description |
+|---|---|
+| `step` | Solver step number |
+| `time` | Simulation time (s) |
+| `solver_dt` | Adaptive time step used (s) |
+| `mx`, `my`, `mz` | Volume-averaged magnetization components |
+| `e_ex` | Exchange energy (J) |
+| `e_demag` | Demagnetization energy (J) |
+| `e_ext` | External field energy (J) |
+| `e_total` | Total energy (J) |
+| `max_dm_dt` | Maximum magnetization rate of change |
+| `max_h_eff` | Maximum effective field magnitude (A/m) |
+| `max_h_demag` | Maximum demagnetization field magnitude (A/m) |
+
+## Field snapshot browsing
+
+Saved field frames are accessible through the run endpoints independently of the live stream:
+
+```text
+GET /v1/runs/:id/fields/:name/latest      — most recently written frame
+GET /v1/runs/:id/fields/:name?step=N      — frame at a specific step
+```
+
+The control room's snapshot browser lists available frames from the artifact index and fetches them on demand. The browser must not parse artifact filenames to infer field identity — it uses the quantity registry and the run endpoints exclusively.
+
+## Artifact browsing
+
+The `artifacts` array in every `session_state` message lists all files written to the run's artifact directory. Supported artifact kinds are:
+
+| Kind | Extension |
+|---|---|
+| `json` | `.json` — metadata, problem IR, execution plan |
+| `csv` | `.csv` — scalar traces |
+| `zarr` | `.zarr` — chunked array storage (directory) |
+| `h5` | `.h5` — HDF5 field archives |
+| `ovf` | `.ovf` — OOMMF vector field format |
+| `file` | All other files |
+
+Artifacts can also be fetched directly:
+
+```text
+GET /v1/runs/:id/artifacts             — full index
+GET /v1/runs/:id/artifacts/:path       — download a specific artifact
+```
+
+<Note>
+  Artifact transport details may evolve from bootstrap JSON/CSV to `.zarr` and `.h5` formats without changing the session/run model. The browser always addresses artifacts through the run endpoints, not through direct filesystem reads.
+</Note>
+
+## Bootstrap endpoint for initial page load
+
+When the control room first loads, it fetches the full current snapshot over HTTP before subscribing to the WebSocket:
+
+```text
+GET /v1/live/current/bootstrap
+```
+
+This endpoint returns the same `SessionStateResponse` shape that the WebSocket delivers, ensuring the page renders immediately with the most recent state rather than waiting for the first WebSocket push.
+
+## Commands
+
+The control room can send commands to the running session through:
+
+```text
+POST /v1/live/current/commands
+```
+
+Commands are queued and delivered to the runner with monotonically increasing sequence numbers. The runner polls for new commands and processes them when it can accept input (`can_accept_commands: true` in the `runtime_status` field).

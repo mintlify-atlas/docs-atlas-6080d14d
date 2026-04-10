@@ -1,0 +1,347 @@
+---
+title: "Geometry primitives and CSG operations"
+description: "Fullmag geometry primitives — Box, Cylinder, Sphere, Ellipsoid, Ellipse, ImportedGeometry — and CSG boolean operations for composing complex shapes."
+---
+
+Fullmag describes magnetic body shapes through a small set of analytic primitives and
+constructive solid geometry (CSG) operations. Every geometry object implements `to_ir()` and
+`geometry_name`, making it suitable as a `Ferromagnet.geometry` argument. All dimensions are in
+**metres**.
+
+Geometry objects are immutable frozen dataclasses. CSG nodes compose recursively; the resulting
+tree serializes into the `geometry.entries` section of `ProblemIR`.
+
+## Primitives
+
+### `Box`
+
+Axis-aligned rectangular box centered at the origin.
+
+```python
+import fullmag as fm
+
+# Keyword form
+strip = fm.Box(size=(200e-9, 20e-9, 5e-9), name="strip")
+
+# Positional form
+strip = fm.Box(200e-9, 20e-9, 5e-9, name="strip")
+```
+
+<ParamField path="size" type="tuple[float, float, float]" required>
+  Box extent (dx, dy, dz) in metres. All three components must be positive. May also be passed as
+  three positional arguments `Box(dx, dy, dz)`.
+</ParamField>
+
+<ParamField path="name" type="str" default="box">
+  Geometry name used in `ProblemIR` and referenced by `Region`.
+</ParamField>
+
+IR output:
+
+```json
+{ "kind": "box", "name": "strip", "size": [2e-7, 2e-8, 5e-9] }
+```
+
+---
+
+### `Cylinder`
+
+Circular cylinder centered at the origin with its axis along **z**.
+
+```python
+pillar = fm.Cylinder(radius=50e-9, height=10e-9, name="pillar")
+```
+
+<ParamField path="radius" type="float" required>
+  Cylinder radius in metres. Must be positive.
+</ParamField>
+
+<ParamField path="height" type="float" required>
+  Cylinder height (length along z) in metres. Must be positive.
+</ParamField>
+
+<ParamField path="name" type="str" default="cylinder">
+  Geometry name.
+</ParamField>
+
+IR output:
+
+```json
+{ "kind": "cylinder", "name": "pillar", "radius": 5e-8, "height": 1e-8 }
+```
+
+---
+
+### `Sphere`
+
+Convenience constructor for a uniform ellipsoid. Returns an `Ellipsoid` with all three semi-axes
+equal.
+
+```python
+bead = fm.Sphere(radius=25e-9, name="bead")
+```
+
+<ParamField path="radius" type="float" required>
+  Sphere radius in metres. Must be positive.
+</ParamField>
+
+<ParamField path="name" type="str" default="sphere">
+  Geometry name.
+</ParamField>
+
+---
+
+### `Ellipsoid`
+
+General triaxial ellipsoid centered at the origin with semi-axes rx, ry, rz.
+
+```python
+dot = fm.Ellipsoid(rx=100e-9, ry=50e-9, rz=10e-9, name="dot")
+```
+
+<ParamField path="rx" type="float" required>
+  Semi-axis along x in metres. Must be positive.
+</ParamField>
+
+<ParamField path="ry" type="float" required>
+  Semi-axis along y in metres. Must be positive.
+</ParamField>
+
+<ParamField path="rz" type="float" required>
+  Semi-axis along z in metres. Must be positive.
+</ParamField>
+
+<ParamField path="name" type="str" default="ellipsoid">
+  Geometry name.
+</ParamField>
+
+IR output:
+
+```json
+{ "kind": "ellipsoid", "name": "dot", "rx": 1e-7, "ry": 5e-8, "rz": 1e-8 }
+```
+
+---
+
+### `Ellipse`
+
+Elliptical disk centered at the origin with its axis along **z**. Equivalent to a cylinder with an
+elliptical cross-section.
+
+```python
+disk = fm.Ellipse(rx=100e-9, ry=60e-9, height=5e-9, name="disk")
+```
+
+<ParamField path="rx" type="float" required>
+  Semi-axis along x in metres. Must be positive.
+</ParamField>
+
+<ParamField path="ry" type="float" required>
+  Semi-axis along y in metres. Must be positive.
+</ParamField>
+
+<ParamField path="height" type="float" required>
+  Disk thickness (extent along z) in metres. Must be positive.
+</ParamField>
+
+<ParamField path="name" type="str" default="ellipse">
+  Geometry name.
+</ParamField>
+
+IR output:
+
+```json
+{ "kind": "ellipse", "name": "disk", "rx": 1e-7, "ry": 6e-8, "height": 5e-9 }
+```
+
+---
+
+### `ImportedGeometry`
+
+Load geometry from an external file (STEP, STL, NPZ voxel mask). The file path is resolved at
+planning time relative to the script directory.
+
+```python
+track = fm.ImportedGeometry(
+    source="geometry/track.step",
+    scale=1e-9,        # convert nm → m
+    name="track",
+    volume="full",     # "full" (default) or "surface"
+)
+```
+
+<ParamField path="source" type="str" required>
+  File path to the geometry asset. Supported formats: `.step`, `.stp`, `.stl`, `.npz`.
+</ParamField>
+
+<ParamField path="scale" type="float | tuple[float, float, float]" default="1.0">
+  Uniform or per-axis scale factor applied to the loaded geometry. Use `1e-9` to convert a
+  geometry authored in nanometres to metres.
+</ParamField>
+
+<ParamField path="units" type="str | None" default="None">
+  Convenience unit string applied before `scale`. Accepted values: `"m"`, `"cm"`, `"mm"`,
+  `"um"` / `"µm"`, `"nm"`, `"pm"`. When provided, the unit conversion is multiplied into
+  `scale` at construction time.
+</ParamField>
+
+<ParamField path="name" type="str | None" default="None">
+  Geometry name override. Defaults to the file stem (e.g. `"track"` for `"track.step"`).
+</ParamField>
+
+<ParamField path="volume" type='"full" | "surface"' default='"full"'>
+  `"full"` requests a volumetric mesh for FEM. `"surface"` is preview-only; the FEM solver
+  requires `"full"`.
+</ParamField>
+
+IR output:
+
+```json
+{
+  "kind": "imported_geometry",
+  "name": "track",
+  "source": "geometry/track.step",
+  "format": "step",
+  "scale": 1e-9
+}
+```
+
+---
+
+## CSG operations
+
+All geometry classes inherit the `_GeometryOps` mixin, which provides Python operator overloads
+for CSG composition.
+
+| Expression   | Operator | Class          | Meaning                       |
+|--------------|----------|----------------|-------------------------------|
+| `a - b`      | `-`      | `Difference`   | a minus b                     |
+| `a + b`      | `+`      | `Union`        | a combined with b             |
+| `a & b`      | `&`      | `Intersection` | overlap of a and b            |
+| `a.translate(offset)` | method | `Translate` | translate a by (dx, dy, dz) |
+
+### `Difference`
+
+Boolean subtraction: keep the region of `base` that lies outside `tool`.
+
+```python
+# Box with a cylindrical through-hole
+body = fm.Box(size=(1e-6, 1e-6, 10e-9)) - fm.Cylinder(radius=50e-9, height=10e-9)
+```
+
+<ParamField path="base" type="Geometry" required>
+  The geometry to subtract from.
+</ParamField>
+
+<ParamField path="tool" type="Geometry" required>
+  The geometry to remove from `base`.
+</ParamField>
+
+<ParamField path="name" type="str" default="difference">
+  Geometry name for the resulting node.
+</ParamField>
+
+### `Union`
+
+Boolean union: merge two geometries into one volume.
+
+```python
+combined = fm.Box(size=(200e-9, 200e-9, 5e-9)) + fm.Cylinder(radius=50e-9, height=5e-9)
+```
+
+<ParamField path="a" type="Geometry" required>
+  First geometry operand.
+</ParamField>
+
+<ParamField path="b" type="Geometry" required>
+  Second geometry operand.
+</ParamField>
+
+<ParamField path="name" type="str" default="union">
+  Geometry name for the resulting node.
+</ParamField>
+
+### `Intersection`
+
+Boolean intersection: keep only the overlapping region.
+
+```python
+clipped = fm.Box(size=(200e-9, 200e-9, 5e-9)) & fm.Cylinder(radius=80e-9, height=5e-9)
+```
+
+<ParamField path="a" type="Geometry" required>
+  First geometry operand.
+</ParamField>
+
+<ParamField path="b" type="Geometry" required>
+  Second geometry operand.
+</ParamField>
+
+<ParamField path="name" type="str" default="intersection">
+  Geometry name for the resulting node.
+</ParamField>
+
+### `Translate`
+
+Spatial translation. Can be applied via the `.translate()` method or the `Translate` constructor.
+
+```python
+# Move a cylinder 100 nm along x
+hole = fm.Cylinder(radius=50e-9, height=10e-9).translate((100e-9, 0.0, 0.0))
+```
+
+<ParamField path="geometry" type="Geometry" required>
+  The geometry to translate.
+</ParamField>
+
+<ParamField path="offset" type="tuple[float, float, float]" required>
+  Translation vector (dx, dy, dz) in metres.
+</ParamField>
+
+<ParamField path="name" type="str | None" default="None">
+  Optional name override. When omitted, a name is derived from the base geometry name and the
+  offset components.
+</ParamField>
+
+IR output for `Translate`:
+
+```json
+{
+  "kind": "translate",
+  "name": "cylinder__translate_1e-07_0_0",
+  "base": { "kind": "cylinder", "name": "cylinder", "radius": 5e-8, "height": 1e-8 },
+  "by": [1e-7, 0.0, 0.0]
+}
+```
+
+---
+
+## Complete example
+
+```python
+import fullmag as fm
+
+# Patterned magnetic layer: rectangular film with a circular notch
+film = fm.Box(size=(500e-9, 100e-9, 5e-9), name="film")
+notch = fm.Cylinder(radius=20e-9, height=5e-9, name="notch").translate((0.0, 0.0, 0.0))
+body = (film - notch)
+
+mat = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.01)
+magnet = fm.Ferromagnet(name="film", geometry=body, material=mat)
+
+problem = fm.Problem(
+    name="notched_film",
+    magnets=[magnet],
+    energy=[fm.Exchange(), fm.Demag()],
+    study=fm.TimeEvolution(
+        dynamics=fm.LLG(),
+        outputs=[fm.SaveField("m", every=10e-12)],
+    ),
+)
+```
+
+<Note>
+  Geometry names must be unique across all entries in a single `Problem`. If two `Ferromagnet`
+  objects share the same geometry object, they share the same geometry name and the same spatial
+  domain.
+</Note>

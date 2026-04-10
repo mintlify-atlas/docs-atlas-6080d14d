@@ -1,0 +1,179 @@
+---
+title: "HTTP control plane API overview"
+description: "Overview of the Fullmag local HTTP control plane: base URL, session management, artifact access, live streaming, and links to endpoint references."
+---
+
+Fullmag runs a local HTTP control plane server on **port 8080** when a simulation session is
+active. The control plane exposes session state, run progress, artifacts, field preview data, and
+a WebSocket stream for live observability. The browser control room at `http://localhost:3000`
+connects to this same API. The control plane is a Rust `axum` server embedded in the Fullmag
+binary.
+
+All API routes are prefixed with `/v1/`. There is no authentication—the API is bound to localhost
+and intended for single-user local execution.
+
+```
+Base URL: http://localhost:8080
+```
+
+---
+
+## What the HTTP API provides
+
+| Capability                  | Description                                              |
+|-----------------------------|----------------------------------------------------------|
+| Session state               | Session identity, status, resolved backend, plan summary |
+| Run progress                | Step counts, energy scalars, convergence indicators      |
+| Artifact listing            | Field frames, scalar traces, OVF files, zarr stores      |
+| Artifact download           | Raw file bytes for any artifact by relative path         |
+| Field preview               | Downsampled spatial preview of the current field          |
+| Live streaming              | WebSocket and SSE streams for real-time updates          |
+| Eigen data                  | Spectrum, mode profiles, dispersion curves               |
+| Script sync                 | Round-trip canonical Python script export                |
+| Session commands            | Enqueue run / relax / stop commands to the live runner   |
+
+---
+
+## Core endpoints at a glance
+
+### Health
+
+```
+GET /healthz
+```
+
+Returns `{ "status": "ok", "service": "fullmag-api" }`. Use this to check whether the control
+plane is reachable before sending simulation commands.
+
+### Session state
+
+```
+GET /v1/live/current/state
+```
+
+Returns the full `SessionStateResponse` for the currently active live workspace. This is the
+canonical state snapshot consumed by the browser control room. See [Sessions API](/api/sessions)
+for the full schema.
+
+### Events (SSE)
+
+```
+GET /v1/live/current/events
+```
+
+Server-Sent Events stream. Each event is a JSON-encoded `session_state` envelope with the same
+schema as `/v1/live/current/state`. Subscribe to this endpoint to receive incremental updates
+without polling.
+
+### WebSocket live stream
+
+```
+ws://localhost:8080/ws/live/current
+```
+
+WebSocket endpoint. Text frames carry `session_state` JSON. Binary frames carry packed vector
+preview payloads (raw float arrays) for high-frequency field visualization. Binary payloads are
+identified by the `vector_payload_id` field in the preceding spatial preview state object.
+
+### Artifacts
+
+```
+GET  /v1/live/current/artifacts
+GET  /v1/live/current/artifacts/file?path=<relative>
+```
+
+See [Artifacts API](/api/artifacts) for the full listing and download reference.
+
+---
+
+## Authentication
+
+None. The API server binds to `127.0.0.1:8080`. All requests from the same machine are accepted
+without credentials. Do not expose this port to external networks.
+
+---
+
+## CORS
+
+The server applies a permissive CORS policy (`Access-Control-Allow-Origin: *`) to allow the
+browser control room served on a different port to communicate with the API server.
+
+---
+
+## Content types
+
+All JSON endpoints use `Content-Type: application/json`. Binary artifact downloads return the
+appropriate MIME type for the file extension. OVF files are returned as
+`application/octet-stream`.
+
+---
+
+## Error format
+
+API errors follow a consistent JSON structure:
+
+```json
+{
+  "error": "artifact 'fields/m_0001.ovf' was not found",
+  "status": 404
+}
+```
+
+Common HTTP status codes:
+
+| Code | Meaning                                                  |
+|------|----------------------------------------------------------|
+| 200  | Success                                                  |
+| 400  | Bad request (invalid path, missing parameter)            |
+| 404  | Resource not found (no active session, unknown artifact) |
+| 500  | Internal server error                                    |
+
+---
+
+## Route summary
+
+<AccordionGroup>
+  <Accordion title="Session and state routes">
+    | Method | Path                                  | Description                          |
+    |--------|---------------------------------------|--------------------------------------|
+    | GET    | `/v1/live/current/bootstrap`          | Initial bootstrap state              |
+    | GET    | `/v1/live/current/state`              | Full session state snapshot          |
+    | GET    | `/v1/live/current/events`             | SSE event stream                     |
+    | POST   | `/v1/live/current/publish`            | Internal: runner state publish       |
+    | POST   | `/v1/live/current/create`             | Internal: create live workspace      |
+    | WS     | `/ws/live/current`                    | WebSocket live stream                |
+  </Accordion>
+  <Accordion title="Command and control routes">
+    | Method | Path                                   | Description                         |
+    |--------|----------------------------------------|-------------------------------------|
+    | POST   | `/v1/live/current/commands`            | Enqueue a session command           |
+    | GET    | `/v1/live/current/commands/next`       | Dequeue the next pending command    |
+    | GET    | `/v1/live/current/control/wait`        | Long-poll for next command event    |
+    | POST   | `/v1/run`                              | Start a direct run (POST ProblemIR) |
+  </Accordion>
+  <Accordion title="Artifact routes">
+    | Method | Path                                        | Description              |
+    |--------|---------------------------------------------|--------------------------|
+    | GET    | `/v1/live/current/artifacts`                | List all artifacts       |
+    | GET    | `/v1/live/current/artifacts/file?path=...`  | Download artifact by path|
+    | GET    | `/v1/live/current/eigen/spectrum`           | Eigenfrequency spectrum  |
+    | GET    | `/v1/live/current/eigen/mode?index=...`     | Mode profile data        |
+    | GET    | `/v1/live/current/eigen/dispersion`         | Dispersion curve data    |
+  </Accordion>
+  <Accordion title="Preview routes">
+    | Method | Path                                          | Description              |
+    |--------|-----------------------------------------------|--------------------------|
+    | GET    | `/v1/live/current/preview/selection`          | Current display selection|
+    | POST   | `/v1/live/current/preview/quantity`           | Set preview quantity     |
+    | POST   | `/v1/live/current/preview/component`          | Set field component      |
+    | POST   | `/v1/live/current/preview/autoScaleEnabled`   | Toggle auto scale        |
+    | POST   | `/v1/live/current/preview/refresh`            | Force preview refresh    |
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Related pages
+
+- [Sessions API](/api/sessions) — Session schema, run schema, WebSocket protocol
+- [Artifacts API](/api/artifacts) — Artifact listing, download, and file formats

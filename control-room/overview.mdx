@@ -1,0 +1,114 @@
+---
+title: "Fullmag control room: live simulation UI"
+description: "The browser control room is Fullmag's primary visual interface for local work, with live 2D/3D field views, scalar traces, and artifact browsing."
+---
+
+The Fullmag control room is a Next.js application served at `http://localhost:3000` that acts as the primary visual interface for local simulation work. It is not a secondary admin panel — for local runs it is the core observation surface, in the same spirit as amumax-style quantity-browser workflows. The control room connects to the Rust control-plane API at `http://localhost:8080` and receives live data through a WebSocket stream. It operates on a **singleton current-live workspace** mounted at `/`, which always reflects the most recently active local session without requiring URL-level session routing.
+
+## How the control room starts
+
+Running `fullmag script.py` automatically starts the full application stack and opens the browser. The Rust host binary owns the launch sequence from start to finish.
+
+<Steps>
+  <Step title="Rust receives the CLI request">
+    The `fullmag` binary parses the script path and any flags you passed.
+  </Step>
+  <Step title="Python helper is spawned">
+    Rust spawns a Python helper in your active user environment. The helper loads the script and serialises a canonical `ProblemIR` back to Rust.
+  </Step>
+  <Step title="Validation, planning, and session creation">
+    Rust validates and normalises the IR, runs capability checks, creates a local session, and starts a local API server at `http://localhost:8080`.
+  </Step>
+  <Step title="Browser opens">
+    The launcher opens your default browser to `http://localhost:3000`. The control room loads the singleton current-live workspace at `/` and begins streaming live session state.
+  </Step>
+</Steps>
+
+## CLI launch commands
+
+<CodeGroup>
+```bash Standard launch
+fullmag examples/exchange_relax.py
+```
+
+```bash Keep CLI interactive after run completes
+fullmag -i examples/exchange_relax.py
+```
+
+```bash Suppress the browser entirely
+fullmag examples/exchange_relax.py --headless
+```
+
+```bash Start the control room manually (dev workflow)
+./scripts/dev-control-room.sh
+```
+
+```bash Point the manual control room at a completed session
+./scripts/dev-control-room.sh session-1234567890-12345
+```
+</CodeGroup>
+
+<Note>
+  The control room reuses one local web server URL across runs rather than allocating a new port for every invocation. The singleton workspace at `/` always reflects the current or most recently active local session.
+</Note>
+
+## What you can see
+
+The control room is designed around field visualisation first. The priority order from the architecture spec is:
+
+<CardGroup cols={2}>
+  <Card title="Live 2D field view" icon="grid-2">
+    A 2D colour map of the selected quantity — for example the x, y, or z component of `m` (magnetization) or `H_ex` (exchange field) — updated as each solver step completes.
+  </Card>
+  <Card title="Live 3D magnetization view" icon="cube">
+    A 3D structure view of the selected quantity. The renderer applies an active mask that restricts `m` to magnetic nodes/cells and shows field contributions over the full solver domain.
+  </Card>
+  <Card title="Quantity selector" icon="list">
+    A selector for all quantities the run has emitted. The available set is determined by what the solver has actually implemented and reported, not hardcoded to a single field.
+  </Card>
+  <Card title="Scalar traces" icon="chart-line">
+    Time-series charts of global scalar quantities: `E_ex`, `E_demag`, `E_ext`, `E_total`, step count, simulation time, and solver `dt`.
+  </Card>
+  <Card title="Field snapshot browsing" icon="images">
+    Browse saved field frames produced by `SaveField` output directives in your Python script. Each frame is accessible on demand through the run endpoints.
+  </Card>
+  <Card title="Artifact browser" icon="folder-open">
+    An index of all artifacts written to the run's artifact directory, including `.json`, `.csv`, `.zarr`, `.h5`, and `.ovf` files.
+  </Card>
+</CardGroup>
+
+## Headless and interactive modes
+
+<Tabs>
+  <Tab title="Default (UI enabled)">
+    ```bash
+    fullmag script.py
+    ```
+    Runs the simulation, creates or updates the singleton local live workspace under `.fullmag/local-live/`, starts the control room, and opens the browser to `/`.
+  </Tab>
+  <Tab title="Headless">
+    ```bash
+    fullmag script.py --headless
+    ```
+    Same plan and execution contract, but no browser is opened and the web UI is not required. The API server is optional. Artifacts are still written.
+  </Tab>
+  <Tab title="Interactive">
+    ```bash
+    fullmag -i script.py
+    ```
+    Keeps the CLI open after the run completes so you can inspect the live workspace state, issue follow-up commands, or browse artifacts before the session exits.
+  </Tab>
+</Tabs>
+
+## URLs at a glance
+
+| Surface | URL |
+|---|---|
+| Control room (Next.js) | `http://localhost:3000` |
+| Control-plane API (Rust) | `http://localhost:8080` |
+| Live WebSocket stream | `ws://localhost:8080/ws/live/current` |
+| Singleton workspace bootstrap | `http://localhost:8080/v1/live/current/bootstrap` |
+
+<Tip>
+  To stop stale local control-room processes from a previous session, run `make control-room-stop`.
+</Tip>

@@ -1,80 +1,277 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Get started with Fullmag"
+description: "Clone the repo, start the dev container, build the CLI, and run your first micromagnetics simulation — exchange relaxation on a permalloy strip."
 ---
 
-## Get started in three steps
+Fullmag ships with a dev container that includes the full Rust toolchain, Python runtime, and all build dependencies. The fastest path to a running simulation is to bring that container up, install the launcher inside it, and execute the canonical exchange relaxation example.
 
-Get your documentation site running locally and make your first customization.
+<Steps>
 
-### Step 1: Set up your local environment
+<Step title="Clone the repository and configure the environment">
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+Clone the repo, then copy the example environment file and fill in your credentials:
 
-### Step 2: Deploy your changes
+```bash
+git clone https://github.com/MateuszZelent/fullmag.git
+cd fullmag
+cp .env.example .env
+```
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+Open `.env` and set the three required values:
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+```bash
+POSTGRES_PASSWORD=your-secure-password
+MINIO_ROOT_USER=fullmag
+MINIO_ROOT_PASSWORD=your-minio-password
+```
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+The fourth variable, `RUST_LOG=info`, is optional and controls log verbosity.
 
-### Step 3: Go live
+<Note>
+`POSTGRES_PASSWORD` and `MINIO_ROOT_PASSWORD` must be changed before the containers start. The defaults in `.env.example` are placeholders only.
+</Note>
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+</Step>
+
+<Step title="Start the dev container and open a shell">
+
+Bring up the dev container and its dependencies (PostgreSQL, MinIO, NATS), then open a shell inside it:
+
+<CodeGroup>
+
+```bash just
+just build dev-image   # build the image (first time only)
+make up                # docker compose up -d postgres minio nats dev
+make shell             # docker compose exec dev bash
+```
+
+```bash make
+make up
+make shell
+```
+
+</CodeGroup>
+
+You are now inside the `fullmag/dev` container at `/workspace`. All subsequent commands in this guide run inside this shell unless noted otherwise.
+
+</Step>
+
+<Step title="Build the CLI">
+
+Build and install the `fullmag` launcher into `.fullmag/local/bin/`:
+
+<CodeGroup>
+
+```bash just
+just build fullmag
+```
+
+```bash make
+make install-cli
+```
+
+</CodeGroup>
+
+Then add the launcher to your `PATH`:
+
+```bash
+export PATH="$PWD/.fullmag/local/bin:$PATH"
+fullmag --help
+```
+
+The build detects the available toolchain and CUDA automatically. On a CPU-only dev container it builds without CUDA support; on a host with `nvcc` and CMake ≥ 3.20 it enables the CUDA FDM backend.
+
+</Step>
+
+<Step title="Install the Python package">
+
+Create a virtual environment and install the `fullmag` Python package:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -e 'packages/fullmag-py[meshing]'
+```
+
+The `[meshing]` extra installs gmsh, meshio, scipy, and trimesh — required for FEM mesh generation. Omit the extra if you only need the FDM path.
+
+</Step>
+
+<Step title="Run the canonical exchange relaxation example">
+
+The simplest executable problem is exchange-only relaxation on a permalloy strip using FDM:
+
+```bash
+fullmag examples/exchange_relax.py
+```
+
+This runs the following script end-to-end:
+
+```python examples/exchange_relax.py
+"""Canonical executable example: exchange-only relaxation on a Box geometry.
+
+This is the simplest public-executable problem in Phase 1:
+- Box geometry (direct grid derivation, no voxelizer needed)
+- Exchange energy only
+- LLG with Heun integrator
+- Random initial magnetization (non-trivial exchange field)
+- FDM backend in strict mode
+
+Usage:
+    fullmag examples/exchange_relax.py
+    python examples/exchange_relax.py
+"""
+
+import fullmag as fm
+
+
+def build() -> fm.Problem:
+    strip = fm.Box(size=(200e-9, 20e-9, 5e-9), name="strip")
+    mat = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5)
+    magnet = fm.Ferromagnet(
+        name="strip",
+        geometry=strip,
+        material=mat,
+        m0=fm.init.random(seed=42),
+    )
+
+    return fm.Problem(
+        name="exchange_relax",
+        magnets=[magnet],
+        energy=[fm.Exchange()],
+        study=fm.Relaxation(
+            algorithm="llg_overdamped",
+            torque_tolerance=5e-2,
+            energy_tolerance=1e-21,
+            max_steps=50_000,
+            dynamics=fm.LLG(fixed_timestep=1e-13),
+            outputs=[
+                fm.SaveField("m", every=100e-12),
+                fm.SaveField("H_ex", every=100e-12),
+                fm.SaveScalar("E_ex", every=10e-12),
+            ],
+        ),
+        discretization=fm.DiscretizationHints(
+            fdm=fm.FDM(cell=(2e-9, 2e-9, 5e-9)),
+        ),
+    )
+
+
+if __name__ == "__main__":
+    problem = build()
+    result = fm.Simulation(problem, backend="fdm").run(until=2e-9)
+
+    print(f"Status: {result.status}")
+    if result.steps:
+        print(f"Total steps: {len(result.steps)}")
+        print(f"Final E_ex: {result.steps[-1].e_ex:.6e} J")
+        print(f"Final time: {result.steps[-1].time:.6e} s")
+    if result.output_dir:
+        print(f"Artifacts written to: {result.output_dir}")
+    for note in result.notes:
+        print(f"  Note: {note}")
+```
+
+**What each section does:**
+
+- **`fm.Box`** — declares a rectangular geometry (200 nm × 20 nm × 5 nm). Because it is a box, Fullmag derives the FDM grid directly without a voxelizer.
+- **`fm.Material`** — sets permalloy parameters: saturation magnetization Ms = 800 kA/m, exchange stiffness A = 13 pJ/m, and Gilbert damping α = 0.5 (artificially high to speed up relaxation).
+- **`fm.Ferromagnet`** — binds geometry, material, and initial magnetization. `fm.init.random(seed=42)` starts from a reproducible random state, ensuring a non-trivial exchange field.
+- **`fm.Exchange()`** — adds only the symmetric Heisenberg exchange energy term. Demag and external fields are excluded from this baseline.
+- **`fm.Relaxation`** — drives the system to a minimum-energy state. The LLG-Heun integrator runs until the reduced torque falls below `torque_tolerance` or `max_steps` is reached.
+- **`fm.DiscretizationHints(fdm=fm.FDM(cell=...))`** — requests FDM discretization with 2 nm × 2 nm × 5 nm cells, matching the exchange length for permalloy.
+- **`fm.Simulation(...).run(until=2e-9)`** — hands the `Problem` to the Rust host, which validates `ProblemIR`, plans execution, and runs the FDM solver.
+
+Artifacts (field snapshots, scalar traces) are written to `.fullmag/local-live/` by default.
+
+<Tip>
+Pass `--headless` to suppress the browser UI bootstrap, or `--json` to print the planning output as JSON for scripting.
+</Tip>
+
+</Step>
+
+<Step title="Open the browser control room">
+
+The `fullmag` launcher starts the control room automatically after a simulation completes. If you want to start it manually, or inspect a completed session:
+
+<CodeGroup>
+
+```bash just
+just control-room
+```
+
+```bash make/script
+./scripts/dev-control-room.sh
+```
+
+</CodeGroup>
+
+This starts:
+
+- `fullmag-api` on `http://localhost:8080` — the control-plane HTTP API
+- The Next.js control room on `http://localhost:3000`
+
+Open `http://localhost:3000` in your browser to see the live workspace. Magnetization vectors stream as binary WebSocket frames; scalar traces update in real time via `/ws/live/current`.
+
+To stop the control room:
+
+```bash
+make control-room-stop
+```
+
+</Step>
+
+</Steps>
+
+## CLI reference
+
+The `fullmag` launcher accepts a script path or one of several subcommands.
+
+**Script mode** (most common):
+
+```bash
+fullmag script.py                        # run + open control room
+fullmag script.py --headless             # run without browser
+fullmag script.py -i                     # keep session alive after run
+fullmag script.py --backend fdm --precision double
+fullmag script.py --dev                  # use Next.js dev server for control room
+fullmag script.py --json                 # print planning output as JSON
+```
+
+**Utility subcommands**:
+
+| Command | Description |
+|---------|-------------|
+| `fullmag doctor` | Diagnose installed runtime packs and host capabilities |
+| `fullmag runtime doctor` | Same, via the runtime subcommand |
+| `fullmag validate-json <path>` | Validate a ProblemIR JSON file without running |
+| `fullmag plan-json <path>` | Validate and plan a ProblemIR JSON file |
+| `fullmag run-json <path> --until <s>` | Execute a ProblemIR JSON file directly |
+| `fullmag ui [script.py]` | Launch the desktop Tauri UI shell |
+
+**Session persistence subcommands** (`fullmag session <cmd>`):
+
+| Subcommand | Description |
+|------------|-------------|
+| `save <path> [--profile compact\|solved\|resume\|archive]` | Export session to a `.fms` file |
+| `open <path>` | Import and restore a `.fms` session file |
+| `inspect <path>` | Inspect a `.fms` file without importing |
+| `recover [--clear]` | List or clear crash-recovery snapshots |
+| `gc [--store <path>]` | Run garbage collection on the session store |
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Installation" icon="download" href="/installation">
+    Full prerequisites, optional GPU runtime, and environment variable reference
+  </Card>
+  <Card title="Python DSL" icon="python" href="/python-dsl/overview">
+    Learn the full authoring surface: geometry, materials, energy terms, and studies
+  </Card>
+  <Card title="Backends" icon="microchip" href="/backends/overview">
+    Understand FDM, FEM, and CUDA GPU execution paths
+  </Card>
+  <Card title="Physics reference" icon="atom" href="/physics/overview">
+    Equations, symbols, and validation notes for each implemented term
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

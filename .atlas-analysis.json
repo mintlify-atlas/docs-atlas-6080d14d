@@ -1,0 +1,114 @@
+{
+  "projectType": "ai-ml",
+  "projectName": "Fullmag",
+  "projectDescription": "A micromagnetics simulation platform with an embedded Python DSL, multi-backend execution (FDM/FEM/CUDA), and a live browser control room — all driven by a single canonical problem representation.",
+  "theme": "aspen",
+  "primaryColor": "#3B6FD4",
+  "lightColor": "#E8EFFE",
+  "darkColor": "#1A2F5A",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "installation"
+            ]
+          },
+          {
+            "group": "Python DSL",
+            "pages": [
+              "python-dsl/overview",
+              "python-dsl/model-layer",
+              "python-dsl/study-layer",
+              "python-dsl/runtime-layer"
+            ]
+          },
+          {
+            "group": "Backends & Execution",
+            "pages": [
+              "backends/overview",
+              "backends/fdm",
+              "backends/fem",
+              "backends/cuda-gpu",
+              "backends/hpc-cluster"
+            ]
+          },
+          {
+            "group": "Control Room",
+            "pages": [
+              "control-room/overview",
+              "control-room/sessions-and-runs",
+              "control-room/live-observability"
+            ]
+          },
+          {
+            "group": "Physics Reference",
+            "pages": [
+              "physics/overview",
+              "physics/exchange",
+              "physics/demag",
+              "physics/zeeman-and-dmi",
+              "physics/llg-dynamics",
+              "physics/fem-eigenmodes"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Python API",
+            "pages": [
+              "api/problem-ir",
+              "api/geometry",
+              "api/materials-and-magnets",
+              "api/energy-terms",
+              "api/study-types",
+              "api/simulation-and-result"
+            ]
+          },
+          {
+            "group": "HTTP Control Plane",
+            "pages": [
+              "api/http-overview",
+              "api/sessions",
+              "api/artifacts"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Embedded Python DSL for physics-first problem authoring",
+    "Canonical ProblemIR validated and planned by Rust",
+    "Multi-backend execution: FDM CPU/GPU, FEM MFEM/CUDA, hybrid",
+    "Single CLI launcher (fullmag script.py) for local and HPC runs",
+    "Live browser control room with real-time magnetization visualization",
+    "Native CUDA FDM and MFEM-based FEM GPU backends",
+    "Session/run model with full artifact and provenance tracking",
+    "HPC cluster support via external dispatch (e.g., SLURM/Microlab)",
+    "Physics-first documentation standard (docs/physics/ as single source of truth)"
+  ],
+  "publicApiSurface": [
+    "fm.Problem — top-level problem descriptor",
+    "fm.Ferromagnet — magnetic body with geometry and material",
+    "fm.Material — physical material parameters (Ms, A, alpha)",
+    "fm.Box / fm.Cylinder / fm.Sphere / fm.Ellipsoid / fm.ImportedGeometry — geometry primitives",
+    "fm.Exchange / fm.Demag / fm.Zeeman / fm.InterfacialDMI / fm.BulkDMI — energy terms",
+    "fm.LLG — Landau-Lifshitz-Gilbert dynamics",
+    "fm.TimeEvolution / fm.Relaxation / fm.Eigenmodes — study types",
+    "fm.Simulation(problem, backend=...).run() — execution entry point",
+    "fm.DiscretizationHints with fm.FDM / fm.FEM / fm.Hybrid — discretization selection",
+    "fm.SaveField / fm.SaveScalar / fm.Snapshot — output directives",
+    "fm.init.random / fm.init.uniform / fm.init.texture — magnetization initializers",
+    "fullmag CLI: fullmag script.py [--headless] [-i/--interactive] [--json]",
+    "HTTP API: /api/sessions, /api/sessions/{id}/runs, /ws/live/current"
+  ]
+}

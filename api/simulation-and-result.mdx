@@ -1,0 +1,336 @@
+---
+title: "Simulation and Result: running Fullmag"
+description: "Run a Fullmag Problem with Simulation.run(), read the Result, configure backend targets, and load problems from Python script files programmatically."
+---
+
+`Simulation` is the entry point for executing a `Problem` on a chosen backend and returning a
+`Result` with step statistics, final magnetization state, and artifact output path. The same
+`Problem` object can be wrapped in different `Simulation` instances to target different backends
+or precision levels without modifying the problem definition.
+
+All classes in this section are importable directly from `fullmag`.
+
+---
+
+## `Simulation`
+
+```python
+import fullmag as fm
+
+problem = fm.Problem(...)
+sim = fm.Simulation(problem, backend="fdm", precision="double")
+result = sim.run(until=5e-10)
+```
+
+<ParamField path="problem" type="Problem" required>
+  The `Problem` to simulate. The problem's `runtime` field provides defaults for backend, mode,
+  and precision that are overridden by the explicit arguments below.
+</ParamField>
+
+<ParamField path="backend" type='BackendTarget | str | None' default="None">
+  Execution backend target. When `None`, the value from `problem.runtime.backend_target` is used.
+
+  | Value      | Description                                      |
+  |------------|--------------------------------------------------|
+  | `"auto"`   | Planner selects based on discretization hints    |
+  | `"fdm"`    | Finite difference method (FDM)                   |
+  | `"fem"`    | Finite element method (FEM)                      |
+  | `"hybrid"` | FDM/FEM hybrid (requires `mode="hybrid"`)        |
+</ParamField>
+
+<ParamField path="mode" type='ExecutionMode | str | None' default="None">
+  Execution mode. When `None`, falls back to `problem.runtime.execution_mode`.
+
+  | Value       | Description                                            |
+  |-------------|--------------------------------------------------------|
+  | `"strict"`  | Only canonical validated IR is accepted (default)     |
+  | `"extended"`| Backend-specific hint blocks are permitted             |
+  | `"hybrid"`  | Required when `backend="hybrid"`; coupled pair         |
+</ParamField>
+
+<ParamField path="precision" type='ExecutionPrecision | str | None' default="None">
+  Numerical precision. When `None`, falls back to `problem.runtime.execution_precision`.
+
+  | Value      | Description                                             |
+  |------------|---------------------------------------------------------|
+  | `"double"` | Double precision (default, all backends)                |
+  | `"single"` | Single precision (planned for CUDA FDM path)            |
+</ParamField>
+
+### `Simulation.run(until, output_dir=None)`
+
+Execute the simulation and return a `Result`.
+
+```python
+result = sim.run(until=5e-10)
+result = sim.run(until=2e-9, output_dir="my_outputs/")
+```
+
+<ParamField path="until" type="float | None" required>
+  Simulation stop time in seconds for `TimeEvolution`, or the time budget for `Relaxation`
+  (which may stop earlier on convergence). When `None`, returns a planning-only `Result` with
+  `status="planned"`.
+</ParamField>
+
+<ParamField path="output_dir" type="str | None" default="None">
+  Directory where field frames, scalar traces, and other artifacts are written. Defaults to
+  `"run_output"` when `None`.
+</ParamField>
+
+### `Simulation.to_ir(script_source=None, entrypoint_kind="direct")`
+
+Serialize the simulation to a `ProblemIR` dictionary without executing.
+
+```python
+ir = sim.to_ir(script_source=open("my_script.py").read())
+```
+
+### `Simulation.plan()`
+
+Return a planning-only `Result` without executing. Useful for validating IR structure.
+
+---
+
+## `Result`
+
+The object returned by `Simulation.run()` or `Simulation.plan()`.
+
+<ResponseField name="status" type="str">
+  Execution outcome. Common values:
+
+  | Value              | Description                                                 |
+  |--------------------|-------------------------------------------------------------|
+  | `"completed"`      | Simulation reached the stop time or converged              |
+  | `"planned"`        | Planning-only, no execution attempted                      |
+  | `"not-executable"` | Native runner is not installed                             |
+  | `"failed"`         | Runner encountered an error                                |
+</ResponseField>
+
+<ResponseField name="backend" type="BackendTarget">
+  Resolved backend target used for this result.
+</ResponseField>
+
+<ResponseField name="mode" type="ExecutionMode">
+  Resolved execution mode.
+</ResponseField>
+
+<ResponseField name="precision" type="ExecutionPrecision">
+  Resolved execution precision.
+</ResponseField>
+
+<ResponseField name="steps" type="list[StepStats]">
+  Per-step statistics recorded during execution. Empty when `status="planned"`.
+</ResponseField>
+
+<ResponseField name="final_magnetization" type="list[list[float]] | None">
+  Final magnetization state as a list of `[mx, my, mz]` vectors per cell or FEM node.
+  `None` when execution did not produce a state.
+</ResponseField>
+
+<ResponseField name="output_dir" type="str | None">
+  Directory where artifacts were written. `None` for planning-only results.
+</ResponseField>
+
+<ResponseField name="notes" type="list[str]">
+  Human-readable notes from the runner (e.g. capability gaps, fallback messages).
+</ResponseField>
+
+### `Result.save_state(path, format="auto", dataset="values")`
+
+Serialize the final magnetization state to a file.
+
+```python
+result.save_state("final_m.npz")
+result.save_state("final_m.ovf", format="ovf")
+```
+
+<ParamField path="path" type="str | Path" required>
+  Output file path. Format is inferred from the extension when `format="auto"`.
+</ParamField>
+
+<ParamField path="format" type="str" default='"auto"'>
+  Serialization format. `"auto"`, `"npz"`, `"ovf"`, or `"h5"`.
+</ParamField>
+
+<ParamField path="dataset" type="str" default='"values"'>
+  Dataset name within the file (relevant for HDF5 output).
+</ParamField>
+
+---
+
+## `StepStats`
+
+Per-step statistics collected by the runner and stored in `Result.steps`.
+
+<ResponseField name="step" type="int">
+  Integration step index (0-based).
+</ResponseField>
+
+<ResponseField name="time" type="float">
+  Simulation time at this step, in seconds.
+</ResponseField>
+
+<ResponseField name="dt" type="float">
+  Timestep used for this step, in seconds.
+</ResponseField>
+
+<ResponseField name="e_ex" type="float">
+  Exchange energy in Joules.
+</ResponseField>
+
+<ResponseField name="e_demag" type="float">
+  Demagnetization energy in Joules.
+</ResponseField>
+
+<ResponseField name="e_ext" type="float">
+  External field (Zeeman) energy in Joules.
+</ResponseField>
+
+<ResponseField name="e_total" type="float">
+  Total energy in Joules.
+</ResponseField>
+
+<ResponseField name="max_dm_dt" type="float">
+  Maximum |dm/dt| across all cells, used as a convergence indicator in relaxation.
+</ResponseField>
+
+<ResponseField name="max_h_eff" type="float">
+  Maximum effective field magnitude |H_eff|, in A/m.
+</ResponseField>
+
+<ResponseField name="wall_time_ns" type="int">
+  Wall time for this step in nanoseconds.
+</ResponseField>
+
+---
+
+## `RuntimeSelection`
+
+Advanced execution policy object that lives on `Problem.runtime`. For most use cases the
+`Simulation(backend=..., mode=..., precision=...)` arguments are sufficient; use
+`RuntimeSelection` directly when you need finer device or threading control.
+
+```python
+import fullmag as fm
+
+# Builder pattern: chain method calls
+runtime = (
+    fm.backend
+    .engine("fdm")
+    .cpu()
+    .threads(4)
+    .mode("strict")
+    .precision("double")
+)
+
+problem = fm.Problem(
+    name="demo",
+    runtime=runtime,
+    ...
+)
+```
+
+`fm.backend` is the default `RuntimeSelection()` singleton with all fields set to `"auto"`.
+
+<ParamField path="backend_target" type="str" default='"auto"'>
+  `"auto"`, `"fdm"`, `"fem"`, or `"hybrid"`.
+</ParamField>
+
+<ParamField path="device_target" type="str" default='"auto"'>
+  `"auto"`, `"cpu"`, `"cuda"`, or `"gpu"` (deprecated alias for `"cuda"`).
+</ParamField>
+
+<ParamField path="execution_mode" type="str" default='"strict"'>
+  `"strict"`, `"extended"`, or `"hybrid"`.
+</ParamField>
+
+<ParamField path="execution_precision" type="str" default='"double"'>
+  `"double"` or `"single"`.
+</ParamField>
+
+<ParamField path="cpu_threads" type="int | None" default="None">
+  Number of CPU threads to use. `None` lets the runtime pick the thread count.
+</ParamField>
+
+<ParamField path="gpu_count" type="int" default="0">
+  Number of GPUs to use. Requires `device_target="cuda"`.
+</ParamField>
+
+---
+
+## `load_problem_from_script`
+
+Utility function that loads a Python script, executes it in a sandboxed namespace, and returns
+the `Problem` it defines. The script must expose `problem` at module level or define a `build()`
+function.
+
+```python
+from fullmag import load_problem_from_script
+
+loaded = load_problem_from_script("examples/exchange_relax.py")
+result = fm.Simulation(loaded.problem, backend="fdm").run(until=2e-9)
+```
+
+<ResponseField name="problem" type="Problem">
+  The `Problem` object extracted from the script.
+</ResponseField>
+
+<ResponseField name="script_source" type="str">
+  Raw source text of the loaded script, available for reproducibility hashing.
+</ResponseField>
+
+---
+
+## End-to-end example
+
+```python
+import fullmag as fm
+
+# 1. Define the problem
+strip = fm.Box(size=(200e-9, 20e-9, 5e-9), name="strip")
+mat   = fm.Material(name="Py", Ms=800e3, A=13e-12, alpha=0.5)
+mag   = fm.Ferromagnet(name="strip", geometry=strip, material=mat,
+                       m0=fm.init.random(seed=42))
+
+problem = fm.Problem(
+    name="exchange_relax",
+    magnets=[mag],
+    energy=[fm.Exchange()],
+    study=fm.Relaxation(
+        algorithm="llg_overdamped",
+        torque_tolerance=5e-2,
+        energy_tolerance=1e-21,
+        max_steps=50_000,
+        dynamics=fm.LLG(fixed_timestep=1e-13),
+        outputs=[
+            fm.SaveField("m",    every=100e-12),
+            fm.SaveScalar("E_ex",every=10e-12),
+        ],
+    ),
+    discretization=fm.DiscretizationHints(fdm=fm.FDM(cell=(2e-9, 2e-9, 5e-9))),
+)
+
+# 2. Execute
+result = fm.Simulation(problem, backend="fdm").run(until=2e-9)
+
+# 3. Inspect results
+print(f"Status:      {result.status}")
+print(f"Total steps: {len(result.steps)}")
+if result.steps:
+    final = result.steps[-1]
+    print(f"Final E_ex:  {final.e_ex:.4e} J")
+    print(f"Final time:  {final.time:.4e} s")
+
+# 4. Save final state
+if result.final_magnetization:
+    result.save_state("final_m.npz")
+
+for note in result.notes:
+    print(f"Note: {note}")
+```
+
+<Warning>
+  Single-precision execution (`precision="double"` is the default) requires the CUDA FDM path,
+  which is not available on the CPU reference runner. Requesting `precision="single"` on the
+  CPU path returns `status="not-executable"` with an explanatory note.
+</Warning>
